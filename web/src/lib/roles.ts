@@ -43,3 +43,16 @@ export function getRoleLabelKey(role?: number): string {
 export function getRoleLabel(role?: number): string {
   return t(getRoleLabelKey(role))
 }
+
+const TENANT_ROLE_LABEL_KEYS: Record<string, string> = {
+  organization_admin: 'Organization admin',
+  team_owner: 'Team owner',
+  team_admin: 'Team admin',
+  project_owner: 'Project owner',
+  project_admin: 'Project admin',
+}
+
+export function getTenantRoleLabel(role?: string): string {
+  const key = role ? TENANT_ROLE_LABEL_KEYS[role] : undefined
+  return key ? t(key) : (role ?? '')
+}

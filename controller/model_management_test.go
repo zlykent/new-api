@@ -925,7 +925,7 @@ export function parseTaskResult() { return {}; }
 				exact := &model.Model{ModelName: "matrix-hidden-unpriced", Status: 0, SyncOfficial: 0}
 				require.NoError(t, exact.Insert())
 				rule := &model.Model{ModelName: "matrix-hidden-", NameRule: model.NameRulePrefix}
-				enrichModels([]*model.Model{exact, rule})
+				enrichModels(nil, []*model.Model{exact, rule})
 				assert.Equal(t, []string{"available"}, exact.EnableGroups)
 				assert.Equal(t, []model.BoundChannel{{Name: "Active route", Type: 1}}, exact.BoundChannels)
 				assert.Equal(t, []string{"matrix-hidden-unpriced"}, rule.MatchedModels)
@@ -939,7 +939,7 @@ export function parseTaskResult() { return {}; }
 				assert.Contains(t, response.Body.String(), `"success":true`)
 				var reloaded model.Model
 				require.NoError(t, db.First(&reloaded, exact.Id).Error)
-				enrichModels([]*model.Model{&reloaded})
+				enrichModels(nil, []*model.Model{&reloaded})
 				assert.Equal(t, exact.Endpoints, reloaded.Endpoints)
 				assert.Empty(t, reloaded.BoundChannels)
 				prices, err := model.GetModelPricingSnapshot([]string{"matrix-hidden-unpriced", "matrix-renamed"})
@@ -1354,7 +1354,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					pricingBefore, err := model.GetModelPricingSnapshot([]string{name, second.ModelName})
 					require.NoError(t, err)
 					if rule != model.NameRuleExact {
-						_, err := model.DeleteModelMetadata([]int{first.Id, second.Id}, true, true)
+						_, err := model.DeleteModelMetadata(nil, []int{first.Id, second.Id}, true, true)
 						require.EqualError(t, err, "only exact-match models can be removed from channels")
 						after, err := model.GetModelPricingSnapshot([]string{name, second.ModelName})
 						require.NoError(t, err)
@@ -1376,7 +1376,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 							tx.AddError(errors.New("injected model deletion failure"))
 						}
 					}))
-					result, err := model.DeleteModelMetadata([]int{first.Id, second.Id}, true, false)
+					result, err := model.DeleteModelMetadata(nil, []int{first.Id, second.Id}, true, false)
 					require.Error(t, err)
 					assert.Zero(t, result)
 					require.NoError(t, db.Callback().Delete().Remove("fail_model_deletion"))
@@ -1425,7 +1425,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					assert.Equal(t, pricingBefore, pricingAfter)
 					require.NoError(t, db.Model(&model.Model{}).Where("id IN ?", []int{first.Id, second.Id}).Count(&count).Error)
 					assert.Zero(t, count)
-					_, err = model.DeleteModelMetadata([]int{first.Id}, true, false)
+					_, err = model.DeleteModelMetadata(nil, []int{first.Id}, true, false)
 					assert.Error(t, err, "stale selections cannot delete newly created records")
 				})
 			}
@@ -1470,7 +1470,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 							}
 						}
 					}))
-					_, err = model.DeleteModelMetadata([]int{metadata.Id}, removeChannels, true)
+					_, err = model.DeleteModelMetadata(nil, []int{metadata.Id}, removeChannels, true)
 					require.Error(t, err)
 					require.NoError(t, db.Callback().Update().Remove("fail_deleted_pricing"))
 					after, err := model.GetModelPricingSnapshot([]string{name, keep})
@@ -1482,7 +1482,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					var channelAfter model.Channel
 					require.NoError(t, db.First(&channelAfter, channel.Id).Error)
 					assert.Equal(t, channel.Models, channelAfter.Models)
-					_, err = model.DeleteModelMetadata([]int{metadata.Id, 999999}, removeChannels, true)
+					_, err = model.DeleteModelMetadata(nil, []int{metadata.Id, 999999}, removeChannels, true)
 					assert.Error(t, err, "a missing model aborts the whole batch")
 					recorder := modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", body, &response)
 					require.True(t, response.Success, recorder.Body.String())
@@ -1504,7 +1504,7 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 				})
 			}
 			for _, ids := range [][]int{nil, {0}, {-1}, make([]int, 1001)} {
-				_, err := model.DeleteModelMetadata(ids, true, false)
+				_, err := model.DeleteModelMetadata(nil, ids, true, false)
 				assert.Error(t, err)
 			}
 		})

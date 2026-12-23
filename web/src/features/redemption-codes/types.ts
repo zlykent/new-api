@@ -33,6 +33,8 @@ export const redemptionSchema = z.object({
   redeemed_time: z.number(),
   expired_time: z.number(), // 0 for never expires
   used_user_id: z.number(),
+  owner_scope: z.string().optional(),
+  owner_id: z.number().optional(),
 })
 
 export type Redemption = z.infer<typeof redemptionSchema>
@@ -77,6 +79,8 @@ export interface RedemptionFormData {
   expired_time: number
   count?: number // Only for create
   status?: number // Only for status update
+  owner_scope?: string
+  owner_id?: number
 }
 
 // ============================================================================

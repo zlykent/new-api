@@ -94,9 +94,16 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	if relayInfo.UsePrice || relayInfo.PriceData.UsePrice {
 		return 0, nil
 	}
-	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
-	if err != nil {
-		return 0, err
+	// 租户额度池与服务账号密钥不消耗用户钱包，跳过钱包余额检查；
+	// 成员分配额度是否充足由计费会话预扣保证。
+	checkWalletQuota := relayInfo.BillingSource != BillingSourceTenant && !relayInfo.IsServiceAccount
+	userQuota := 0
+	if checkWalletQuota {
+		var quotaErr error
+		userQuota, quotaErr = model.GetUserQuota(relayInfo.UserId, false)
+		if quotaErr != nil {
+			return 0, quotaErr
+		}
 	}
 
 	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
@@ -149,7 +156,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	if quota < 0 || relayInfo.FinalPreConsumedQuota > common.MaxQuota-quota {
 		return 0, errors.New("realtime charges exceed the request quota limit")
 	}
-	if userQuota < quota {
+	if checkWalletQuota && userQuota < quota {
 		return 0, fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
 	}
 
@@ -447,6 +454,16 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 			return err
 		}
 		relayInfo.SubscriptionPostDelta += int64(quota)
+	} else if relayInfo.BillingSource == BillingSourceTenant {
+		// 租户额度池不扣用户钱包，在同一事务内调整租户池与令牌额度
+		if err := model.SettleTenantQuota(relayInfo.TenantQuotaTargetType, relayInfo.TenantQuotaTargetId, quota, token); err != nil {
+			return err
+		}
+	} else if relayInfo.BillingSource == BillingSourceTokenOnly {
+		// 服务账号密钥不扣用户钱包，只调整令牌额度
+		if err := model.SettleTokenQuota(quota, token); err != nil {
+			return err
+		}
 	} else if err := model.SettleWalletQuota(relayInfo.UserId, quota, token); err != nil {
 		return err
 	}
@@ -458,7 +475,11 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 }
 
 func checkAndSendQuotaNotify(relayInfo *relaycommon.RelayInfo) {
-	if relayInfo == nil {
+	if relayInfo == nil || relayInfo.UserId <= 0 {
+		return
+	}
+	if relayInfo.BillingSource == BillingSourceTenant || relayInfo.BillingSource == BillingSourceTokenOnly {
+		// 租户/令牌额度不扣用户钱包，钱包余额提醒不适用
 		return
 	}
 	userSetting := relayInfo.UserSetting

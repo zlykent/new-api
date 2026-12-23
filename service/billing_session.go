@@ -143,6 +143,10 @@ func (s *BillingSession) needsRefundLocked() bool {
 	if sub, ok := s.funding.(*SubscriptionFunding); ok && sub.preConsumed > 0 {
 		return true
 	}
+	// 租户额度池可能在 tokenConsumed=0（如 playground）时仍预扣了额度
+	if tenantFunding, ok := s.funding.(*TenantQuotaFunding); ok && tenantFunding.consumed > 0 {
+		return true
+	}
 	return false
 }
 
@@ -242,6 +246,10 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
+		if errors.Is(err, ErrInsufficientTenantQuota) {
+			tenantFunding, _ := s.funding.(*TenantQuotaFunding)
+			return tenantQuotaInsufficientError(s.lang, tenantFunding)
+		}
 		errMsg := err.Error()
 		if strings.Contains(errMsg, "no active subscription") || strings.Contains(errMsg, "subscription quota insufficient") {
 			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgQuotaSubscriptionInsufficient, map[string]any{"Error": errMsg})), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
@@ -255,6 +263,21 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	s.syncRelayInfo()
 
 	return nil
+}
+
+// tenantQuotaInsufficientError maps an exhausted tenant quota pool to the
+// standard insufficient-quota error with the current available balance.
+func tenantQuotaInsufficientError(lang string, funding *TenantQuotaFunding) *types.NewAPIError {
+	remaining := int64(0)
+	if funding != nil {
+		if balance, _, err := model.GetTenantQuotaBalance(funding.targetType, funding.targetId); err == nil {
+			remaining = balance
+		}
+	}
+	return types.NewErrorWithStatusCode(
+		errors.New(i18n.Translate(lang, i18n.MsgQuotaTenantInsufficient, map[string]any{"Remaining": logger.FormatQuota(int(remaining))})),
+		types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
+		types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 }
 
 func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) error {
@@ -279,6 +302,19 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
+		return nil
+	case *TenantQuotaFunding:
+		// 租户维度密钥只消耗分配额度，不足直接拒绝，不允许透支或回退钱包。
+		if err := funding.PreConsume(delta); err != nil {
+			if errors.Is(err, ErrInsufficientTenantQuota) {
+				return tenantQuotaInsufficientError(s.lang, funding)
+			}
+			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		}
+		return nil
+	case *TokenOnlyFunding:
+		// Service account keys have no wallet or subscription backing; token
+		// quota is the only funding source and is adjusted separately.
 		return nil
 	case *SubscriptionFunding:
 		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, int64(delta)); err != nil {
@@ -307,6 +343,12 @@ func (s *BillingSession) rollbackFundingReserve(delta int) {
 	case *SubscriptionFunding:
 		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, -int64(delta)); err != nil {
 			common.SysLog(common.LogText("error rolling back subscription funding reserve: %s", err.Error()))
+		}
+	case *TenantQuotaFunding:
+		if err := model.IncreaseTenantQuota(funding.targetType, funding.targetId, delta); err != nil {
+			common.SysLog(common.LogText("error rolling back tenant funding reserve: %s", err.Error()))
+		} else {
+			funding.consumed -= delta
 		}
 	}
 }
@@ -363,6 +405,14 @@ func (s *BillingSession) syncRelayInfo() {
 	info.FinalPreConsumedQuota = s.preConsumedQuota
 	info.BillingSource = s.funding.Source()
 
+	if tenantFunding, ok := s.funding.(*TenantQuotaFunding); ok {
+		info.TenantQuotaTargetType = tenantFunding.targetType
+		info.TenantQuotaTargetId = tenantFunding.targetId
+	} else {
+		info.TenantQuotaTargetType = ""
+		info.TenantQuotaTargetId = 0
+	}
+
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
 		info.SubscriptionId = sub.subscriptionId
 		info.SubscriptionPreConsumed = sub.preConsumed + int64(s.extraReserved)
@@ -385,6 +435,38 @@ func (s *BillingSession) syncRelayInfo() {
 func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preConsumedQuota int) (*BillingSession, *types.NewAPIError) {
 	if relayInfo == nil {
 		return nil, types.NewError(fmt.Errorf("relayInfo is nil"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
+
+	// 归属组织/团队/项目的密钥（含服务账号密钥）只消耗租户分配额度：
+	// 服务账号密钥消耗对应层级的额度池，成员密钥消耗该成员在对应范围内的分配额度。
+	// 用户钱包和订阅不会被触碰，分配额度不足时直接拒绝。
+	if targetType, targetId := model.ResolveTenantQuotaTarget(relayInfo.OrganizationId, relayInfo.TeamId, relayInfo.ProjectId, relayInfo.IsServiceAccount, relayInfo.UserId); targetType != "" && targetId > 0 {
+		session := &BillingSession{
+			relayInfo: relayInfo,
+			funding: &TenantQuotaFunding{
+				targetType: targetType,
+				targetId:   targetId,
+			},
+			lang: i18n.StatedLang(c),
+		}
+		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+			return nil, apiErr
+		}
+		return session, nil
+	}
+
+	// Service account keys (userId=0) only consume the token quota: there is
+	// no wallet or subscription to charge or refund.
+	if relayInfo.IsServiceAccount {
+		session := &BillingSession{
+			relayInfo: relayInfo,
+			funding:   &TokenOnlyFunding{},
+			lang:      i18n.StatedLang(c),
+		}
+		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+			return nil, apiErr
+		}
+		return session, nil
 	}
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)

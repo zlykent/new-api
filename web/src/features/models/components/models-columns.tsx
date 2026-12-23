@@ -36,6 +36,9 @@ import {
 } from '@/features/model-pricing/api'
 import { modelPricingDisplay } from '@/features/model-pricing/pricing'
 import { ModelPriceCell } from '@/features/pricing/components/model-price-cell'
+import { ResourceScopeBadge } from '@/features/tenants/components/resource-scope-badge'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { formatTimestampToDate } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 
@@ -57,6 +60,7 @@ export function useModelsColumns(
 ): ColumnDef<Model>[] {
   const { t } = useTranslation()
   const canPrice = useCanEditModelPricing()
+  const isAdmin = useIsGlobalAdmin()
   const { setCurrentRow, setOpen } = useModels()
   const vendorMap = useMemo(
     () => new Map(vendors.map((vendor) => [vendor.id, vendor])),
@@ -104,6 +108,8 @@ export function useModelsColumns(
           const model = row.original
           const vendor = vendorMap.get(model.vendor_id ?? 0)
           const iconKey = model.icon || vendor?.icon || model.model_name[0]
+          const canManage =
+            model.id === 0 || canManageResourceScope(model.owner_scope, isAdmin)
           return (
             <div className='flex max-w-[320px] min-w-0 items-start gap-2.5 py-1'>
               <span className='mt-1 flex size-6 shrink-0 items-center justify-center'>
@@ -111,17 +117,26 @@ export function useModelsColumns(
               </span>
               <div className='min-w-0 flex-1'>
                 <div className='flex min-w-0 items-center gap-1'>
-                  <Button
-                    variant='link'
-                    className='text-foreground h-auto min-w-0 shrink justify-start p-0 font-mono text-sm'
-                    title={model.model_name}
-                    onClick={() => {
-                      setCurrentRow(model)
-                      setOpen('update-model')
-                    }}
-                  >
-                    <span className='truncate'>{model.model_name}</span>
-                  </Button>
+                  {canManage ? (
+                    <Button
+                      variant='link'
+                      className='text-foreground h-auto min-w-0 shrink justify-start p-0 font-mono text-sm'
+                      title={model.model_name}
+                      onClick={() => {
+                        setCurrentRow(model)
+                        setOpen('update-model')
+                      }}
+                    >
+                      <span className='truncate'>{model.model_name}</span>
+                    </Button>
+                  ) : (
+                    <span
+                      className='min-w-0 truncate font-mono text-sm'
+                      title={model.model_name}
+                    >
+                      {model.model_name}
+                    </span>
+                  )}
                   <CopyButton
                     value={model.model_name}
                     className='size-6 shrink-0'
@@ -144,6 +159,22 @@ export function useModelsColumns(
             </div>
           )
         },
+      },
+      {
+        id: 'owner_scope',
+        header: t('Resource scope'),
+        size: 190,
+        enableSorting: false,
+        meta: { mobileHidden: true },
+        cell: ({ row }) =>
+          row.original.id > 0 ? (
+            <ResourceScopeBadge
+              ownerScope={row.original.owner_scope}
+              ownerId={row.original.owner_id}
+            />
+          ) : (
+            <span className='text-muted-foreground text-sm'>—</span>
+          ),
       },
       {
         id: 'pricing',
@@ -379,5 +410,14 @@ export function useModelsColumns(
         meta: { mobileHidden: true },
       },
     ]
-  }, [t, canPrice, vendorMap, priceMap, pricingState, setCurrentRow, setOpen])
+  }, [
+    t,
+    canPrice,
+    isAdmin,
+    vendorMap,
+    priceMap,
+    pricingState,
+    setCurrentRow,
+    setOpen,
+  ])
 }

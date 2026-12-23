@@ -94,6 +94,17 @@ func SettleWalletQuota(userID, delta int, token *SettlementToken) error {
 	return settleQuota(int64(delta), token, userID, nil)
 }
 
+// SettleTokenQuota 仅调整令牌额度，不触碰用户钱包，用于服务账号密钥（token.UserId == 0）。
+func SettleTokenQuota(delta int, token *SettlementToken) error {
+	if delta == 0 {
+		return nil
+	}
+	if token == nil {
+		return errors.New("invalid token settlement")
+	}
+	return settleQuota(int64(delta), token, 0, func(*gorm.DB) error { return nil })
+}
+
 // settleQuota applies the funding adjustment (a wallet or a subscription)
 // and the token adjustment together. A positive delta is a charge.
 func settleQuota(delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {

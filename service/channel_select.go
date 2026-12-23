@@ -46,6 +46,21 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 	GetChannelConstraints(c).AddFilter(filter)
 }
 
+// AppendTenantScopeFilter 追加租户渠道隔离过滤：无租户上下文的请求只能选择公共渠道，
+// 租户请求可选公共渠道及所属组织、团队、项目的渠道。
+func AppendTenantScopeFilter(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	tenant, _ := common.GetContextKeyType[*model.TenantContext](c, constant.ContextKeyTenantInfo)
+	GetChannelConstraints(c).AddFilter(dto.ChannelFilter{
+		Kind:                 dto.FilterTenantScope,
+		TenantOrganizationId: tenant.OrganizationIdOf(),
+		TenantTeamId:         tenant.TeamIdOf(),
+		TenantProjectId:      tenant.ProjectIdOf(),
+	})
+}
+
 type RetryParam struct {
 	Ctx          *gin.Context
 	TokenGroup   string

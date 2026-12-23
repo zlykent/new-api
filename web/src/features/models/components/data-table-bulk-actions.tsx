@@ -30,6 +30,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
 
 import { handleBatchEnableModels, handleBatchDisableModels } from '../lib'
@@ -47,6 +49,7 @@ export function DataTableBulkActions<TData>({
 }: DataTableBulkActionsProps<TData>) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const isAdmin = useIsGlobalAdmin()
   const [vendorOperation, setVendorOperation] =
     useState<VendorOperation | null>(null)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
@@ -67,6 +70,11 @@ export function DataTableBulkActions<TData>({
   )
 
   const selectedModels = selectedRows.map((row) => row.original as Model)
+  // 包含非管理员不可管理的公共模型时，禁止批量变更操作。
+  const hasUnmanageableSelection = selectedModels.some(
+    (model) => model.id > 0 && !canManageResourceScope(model.owner_scope, isAdmin)
+  )
+  const mutateDisabled = hasMissingMetadata || hasUnmanageableSelection
 
   const handleClearSelection = () => {
     table.resetRowSelection()
@@ -124,7 +132,7 @@ export function DataTableBulkActions<TData>({
           variant='outline'
           size='icon'
           className='size-8'
-          disabled={hasMissingMetadata}
+          disabled={mutateDisabled}
           title={t(
             hasMissingMetadata
               ? 'Add metadata to all selected models first.'
@@ -141,7 +149,7 @@ export function DataTableBulkActions<TData>({
           variant='outline'
           size='icon'
           className='size-8'
-          disabled={hasMissingMetadata}
+          disabled={mutateDisabled}
           title={t(
             hasMissingMetadata
               ? 'Add metadata to all selected models first.'
@@ -164,7 +172,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
-                disabled={hasMissingMetadata}
+                disabled={mutateDisabled}
                 onClick={handleEnableAll}
                 className='size-8'
                 aria-label={t('Show selected models in model square')}
@@ -194,7 +202,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
-                disabled={hasMissingMetadata}
+                disabled={mutateDisabled}
                 onClick={handleDisableAll}
                 className='size-8'
                 aria-label={t('Hide selected models from model square')}
@@ -245,7 +253,7 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='destructive'
                 size='icon'
-                disabled={hasMissingMetadata}
+                disabled={mutateDisabled}
                 onClick={() => setShowDeleteConfirm(true)}
                 className='size-8'
                 aria-label={t('Delete selected models')}

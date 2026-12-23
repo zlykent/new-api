@@ -24,6 +24,7 @@ import { BadgeCell } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge } from '@/components/status-badge'
 import { TableId } from '@/components/table-id'
+import { ResourceScopeBadge } from '@/features/tenants/components/resource-scope-badge'
 import { formatQuota } from '@/lib/format'
 
 import { formatDuration, formatResetPeriod } from '../lib'
@@ -62,6 +63,19 @@ export function useSubscriptionsColumns(): ColumnDef<PlanRecord>[] {
           )
         },
         size: 200,
+      },
+      {
+        accessorFn: (row) => row.plan.owner_scope,
+        id: 'owner_scope',
+        header: t('Resource scope'),
+        meta: { mobileHidden: true },
+        cell: ({ row }) => (
+          <ResourceScopeBadge
+            ownerScope={row.original.plan.owner_scope}
+            ownerId={row.original.plan.owner_id}
+          />
+        ),
+        size: 190,
       },
       {
         accessorFn: (row) => row.plan.price_amount,

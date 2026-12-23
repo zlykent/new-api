@@ -122,6 +122,21 @@ func GetGroupsEnabledModels(groups []string) []string {
 	return models
 }
 
+// GetGroupsEnabledModelsInTenantScope 按 groups 顺序获取租户可见渠道上启用的模型并去重
+func GetGroupsEnabledModelsInTenantScope(groups []string, tenant *model.TenantContext) []string {
+	seen := make(map[string]struct{})
+	models := make([]string, 0)
+	for _, group := range groups {
+		for _, modelName := range model.GetGroupEnabledModelsInTenantScope(group, tenant) {
+			if _, ok := seen[modelName]; !ok {
+				seen[modelName] = struct{}{}
+				models = append(models, modelName)
+			}
+		}
+	}
+	return models
+}
+
 // GetUserGroupRatio 获取用户使用某个分组的倍率
 // userGroup 用户分组
 // group 需要获取倍率的分组

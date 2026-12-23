@@ -34,6 +34,12 @@ type BaseNavItem = {
    * `useSidebarView`). Route-level guards still enforce access independently.
    */
   requiredRole?: number
+  /**
+   * When true, the item is only shown to global admins and organization admins
+   * who can manage organizations (see `useSidebarView`). Route-level guards
+   * still enforce access independently.
+   */
+  requiresOrganizationManager?: boolean
 }
 
 /**

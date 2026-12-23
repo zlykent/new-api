@@ -18,6 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import {
+  normalizeOwnerId,
+  normalizeResourceScope,
+} from '@/features/tenants/lib/resource-scope'
+
 import type { Model } from '../types'
 import { parseModelTags as parseTagsFromUtils } from './model-utils'
 
@@ -28,20 +33,33 @@ import { parseModelTags as parseTagsFromUtils } from './model-utils'
 /**
  * Model form validation schema
  */
-export const modelFormSchema = z.object({
-  id: z.number().optional(),
-  model_name: z.string().min(1, 'Model name is required'),
-  description: z.string().default(''),
-  icon: z.string().default(''),
-  tags: z.array(z.string()).default([]),
-  vendor_id: z.number(),
-  endpoints: z.string().default(''),
-  name_rule: z.number().min(0).max(3).default(0),
-  status: z.boolean().default(true),
-  sync_official: z.boolean().default(true),
-  enable_groups: z.array(z.string()).default([]),
-  quota_types: z.array(z.number()).default([]),
-})
+export const modelFormSchema = z
+  .object({
+    id: z.number().optional(),
+    model_name: z.string().min(1, 'Model name is required'),
+    description: z.string().default(''),
+    icon: z.string().default(''),
+    tags: z.array(z.string()).default([]),
+    vendor_id: z.number(),
+    endpoints: z.string().default(''),
+    model_info: z.string().default(''),
+    name_rule: z.number().min(0).max(3).default(0),
+    status: z.boolean().default(true),
+    sync_official: z.boolean().default(true),
+    enable_groups: z.array(z.string()).default([]),
+    quota_types: z.array(z.number()).default([]),
+    owner_scope: z.string().default('public'),
+    owner_id: z.number().default(0),
+  })
+  .superRefine((data, ctx) => {
+    if (parseModelInfoObject(data.model_info) === null) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['model_info'],
+        message: 'Model info must be a JSON object',
+      })
+    }
+  })
 
 export type ModelFormValues = z.infer<typeof modelFormSchema>
 
@@ -52,11 +70,14 @@ export const MODEL_FORM_DEFAULT_VALUES: ModelFormValues = {
   tags: [],
   vendor_id: 0,
   endpoints: '',
+  model_info: '',
   name_rule: 0,
   status: true,
   sync_official: true,
   enable_groups: [],
   quota_types: [],
+  owner_scope: 'public',
+  owner_id: 0,
 }
 
 // ============================================================================
@@ -92,11 +113,17 @@ export function transformModelToFormDefaults(model: Model): ModelFormValues {
     tags: parseTagsFromUtils(model.tags),
     vendor_id: model.vendor_id ?? 0,
     endpoints: model.endpoints || '',
+    model_info:
+      model.model_info && Object.keys(model.model_info).length > 0
+        ? JSON.stringify(model.model_info, null, 2)
+        : '',
     name_rule: model.name_rule || 0,
     status: model.status === 1,
     sync_official: model.sync_official === 1,
     enable_groups: model.enable_groups || [],
     quota_types: model.quota_types || [],
+    owner_scope: normalizeResourceScope(model.owner_scope),
+    owner_id: normalizeOwnerId(model.owner_scope, model.owner_id),
   }
 }
 
@@ -114,17 +141,40 @@ export function transformFormDataToModelPayload(
     tags: formatTagsArray(formData.tags),
     vendor_id: formData.vendor_id,
     endpoints: formData.endpoints || '',
+    model_info: parseModelInfoObject(formData.model_info) ?? {},
     name_rule: formData.name_rule,
     status: formData.status ? 1 : 0,
     sync_official: formData.sync_official ? 1 : 0,
     enable_groups: formData.enable_groups,
     quota_types: formData.quota_types,
+    owner_scope: normalizeResourceScope(formData.owner_scope),
+    owner_id: normalizeOwnerId(formData.owner_scope, formData.owner_id),
   }
 }
 
 // ============================================================================
 // Parsing and Formatting Helpers
 // ============================================================================
+
+/**
+ * Parse the model info JSON editor value. Empty input is an empty object;
+ * invalid or non-object JSON returns null.
+ */
+export function parseModelInfoObject(
+  value: string | undefined
+): Record<string, unknown> | null {
+  const trimmed = value?.trim()
+  if (!trimmed) return {}
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    return null
+  }
+  return null
+}
 
 /**
  * Format tags array to string

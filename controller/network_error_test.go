@@ -83,7 +83,12 @@ func TestServiceOutagesHideConnectionDetails(t *testing.T) {
 		{"WeChat", "/api/oauth/wechat?code=private-test-code", "", public, WeChatAuth},
 		{"Turnstile", "/api/verification?turnstile=private-test-code", "", "Turnstile verification failed", middleware.TurnstileCheck()},
 		{"OIDC", "/api/custom-oauth-provider/discovery", fmt.Sprintf(`{"well_known_url":%q}`, server.URL+"/private-test-code"), "Unable to connect to OIDC server", FetchCustomOAuthDiscovery},
-		{"Ollama stream", "/api/channel/ollama/pull/stream", `{"channel_id":1,"model_name":"demo"}`, public, OllamaPullModelStream},
+		{"Ollama stream", "/api/channel/ollama/pull/stream", `{"channel_id":1,"model_name":"demo"}`, public, func(c *gin.Context) {
+			// 渠道管理接口由管理员访问，直接调用控制器时模拟全局管理员上下文。
+			c.Set("id", 1)
+			c.Set("role", common.RoleRootUser)
+			OllamaPullModelStream(c)
+		}},
 		{"ratio sync", "/api/ratio_sync/fetch", fmt.Sprintf(`{"upstreams":[{"name":"local","base_url":%q}],"timeout":1}`, server.URL), public, FetchUpstreamRatios},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

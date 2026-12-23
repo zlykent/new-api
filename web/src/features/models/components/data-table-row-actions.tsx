@@ -29,6 +29,8 @@ import {
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
 import { useCanEditModelPricing } from '@/features/model-pricing/api'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 
 import { handleToggleModelStatus, isModelEnabled } from '../lib'
 import type { Model } from '../types'
@@ -42,12 +44,16 @@ interface DataTableRowActionsProps {
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const canPrice = useCanEditModelPricing()
+  const isAdmin = useIsGlobalAdmin()
   const model = row.original
   const { setOpen, setCurrentRow } = useModels()
   const queryClient = useQueryClient()
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
 
   const isEnabled = isModelEnabled(model)
+  // 已有元数据的公共模型对非全局管理员只读，未建模的目录模型可创建到可管理范围。
+  const canManage =
+    model.id === 0 || canManageResourceScope(model.owner_scope, isAdmin)
 
   const handleEdit = () => {
     setCurrentRow(model)
@@ -67,6 +73,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
       <Button
         variant='ghost'
         size='sm'
+        disabled={!canManage}
         onClick={handleEdit}
         title={model.id > 0 ? t('Edit') : t('Add metadata')}
       >
@@ -88,7 +95,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </Button>
       )}
 
-      {model.id > 0 && (
+      {model.id > 0 && canManage && (
         <DataTableRowActionMenu ariaLabel={t('Open menu')}>
           <DropdownMenuItem onClick={handleToggleStatus}>
             {toggleLabel}

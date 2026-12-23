@@ -60,6 +60,9 @@ type Channel struct {
 
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
+	// ResourceScope 描述渠道归属：公共、组织、团队或项目。
+	ResourceScope
+
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see

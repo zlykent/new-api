@@ -23,6 +23,7 @@ import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 
 import { updateUserSettings } from '../api'
+import { ProfileHeader } from '../components/profile-header'
 import { NotificationTab } from '../components/tabs/notification-tab'
 import type { UserProfile } from '../types'
 
@@ -341,5 +342,94 @@ describe('notifications a user receives', () => {
     )
     await save(onUpdate)
     expect(sentBody(put)).toMatchObject({ channel_notify_enabled: true })
+  })
+})
+
+describe('profile header organization', () => {
+  it('shows the organization the user belongs to', () => {
+    render(
+      <ProfileHeader
+        profile={{
+          ...profile,
+          organization: {
+            id: 7,
+            name: 'acme',
+            display_name: 'Acme Inc',
+            role: 'member',
+          },
+        }}
+        loading={false}
+      />
+    )
+    expect(screen.getByText('Acme Inc')).toBeInTheDocument()
+    expect(screen.getByText('Organization:')).toBeInTheDocument()
+  })
+
+  it('falls back to the organization identifier and hides it without an organization', () => {
+    const withOrganization = render(
+      <ProfileHeader
+        profile={{
+          ...profile,
+          organization: { id: 8, name: 'beta', role: 'member' },
+        }}
+        loading={false}
+      />
+    )
+    expect(screen.getByText('beta')).toBeInTheDocument()
+    withOrganization.unmount()
+
+    render(<ProfileHeader profile={profile} loading={false} />)
+    expect(screen.queryByText('Organization:')).not.toBeInTheDocument()
+  })
+
+  it('shows organization, team, and project roles with their resource names', () => {
+    render(
+      <ProfileHeader
+        profile={{
+          ...profile,
+          organization: {
+            id: 7,
+            name: 'acme',
+            display_name: 'Acme Inc',
+            role: 'org_admin',
+          },
+          roles: [
+            {
+              role: 'organization_admin',
+              scope: 'organization',
+              resource_id: 7,
+              name: 'acme',
+              display_name: 'Acme Inc',
+            },
+            {
+              role: 'team_owner',
+              scope: 'team',
+              resource_id: 21,
+              name: 'core-team',
+              display_name: 'Core Team',
+            },
+            {
+              role: 'project_admin',
+              scope: 'project',
+              resource_id: 31,
+              name: 'mobile',
+            },
+          ],
+        }}
+        loading={false}
+      />
+    )
+    expect(screen.getByText('Organization admin · Acme Inc')).toBeVisible()
+    expect(screen.getByText('Team owner · Core Team')).toBeVisible()
+    expect(screen.getByText('Project admin · mobile')).toBeVisible()
+  })
+
+  it('hides role badges when the user holds no tenant roles', () => {
+    render(
+      <ProfileHeader profile={{ ...profile, roles: [] }} loading={false} />
+    )
+    expect(
+      screen.queryByText(/Organization admin|Team owner|Project admin/)
+    ).not.toBeInTheDocument()
   })
 })

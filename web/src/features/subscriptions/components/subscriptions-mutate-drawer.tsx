@@ -62,6 +62,12 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
+import { ResourceScopeField } from '@/features/tenants/components/resource-scope-field'
+import { isResourceScopeOwnerMissing } from '@/features/tenants/lib/resource-scope'
+import {
+  useApplyDefaultResourceScope,
+  useDefaultResourceScope,
+} from '@/features/tenants/lib/resource-scope-options'
 import { getPaymentErrorTranslation } from '@/features/wallet/lib/payment'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -97,6 +103,7 @@ export function SubscriptionsMutateDrawer({
 }: Props) {
   const { t } = useTranslation()
   const isEdit = !!currentRow?.plan?.id
+  const defaultScope = useDefaultResourceScope()
   const { triggerRefresh } = useSubscriptions()
   const { meta: currencyMeta } = getCurrencyDisplay()
   const tokensOnly = currencyMeta.kind === 'tokens'
@@ -152,6 +159,16 @@ export function SubscriptionsMutateDrawer({
 
   const durationUnit = form.watch('duration_unit')
   const resetPeriod = form.watch('quota_reset_period')
+  const ownerScope = form.watch('owner_scope')
+  useApplyDefaultResourceScope({
+    active: open && !isEdit,
+    defaultScope,
+    scope: ownerScope,
+    onApply: (nextScope) => {
+      form.setValue('owner_scope', nextScope, { shouldDirty: false })
+      form.setValue('owner_id', 0, { shouldDirty: false })
+    },
+  })
   // Gate "+ Create on Pancake" on the same checks the mint handler runs.
   const watchedTitle = form.watch('title')
   const watchedPrice = form.watch('price_amount')
@@ -161,6 +178,10 @@ export function SubscriptionsMutateDrawer({
     Number(watchedPrice ?? 0) > 0
 
   const onSubmit = async (values: PlanFormValues) => {
+    if (isResourceScopeOwnerMissing(values.owner_scope, values.owner_id)) {
+      toast.error(t('Resource scope owner is required'))
+      return
+    }
     setIsSubmitting(true)
     try {
       const payload = formValuesToPlanPayload(values)
@@ -329,6 +350,24 @@ export function SubscriptionsMutateDrawer({
                     <FormMessage />
                   </FormItem>
                 )}
+              />
+
+              <ResourceScopeField
+                scope={ownerScope}
+                ownerId={form.watch('owner_id')}
+                onScopeChange={(nextScope) =>
+                  form.setValue('owner_scope', nextScope, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  })
+                }
+                onOwnerIdChange={(ownerId) =>
+                  form.setValue('owner_id', ownerId, {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  })
+                }
+                idPrefix='subscription-scope'
               />
 
               <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>

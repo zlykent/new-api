@@ -102,6 +102,8 @@ export const channelSchema = z.object({
     multi_key_mode: 'random',
   }),
   settings: z.string().default('{}'), // other_settings JSON
+  owner_scope: z.string().optional(),
+  owner_id: z.number().optional(),
 })
 
 export type Channel = z.infer<typeof channelSchema>
@@ -415,6 +417,8 @@ export interface ChannelFormData {
   header_override?: string
   settings?: string
   other?: string
+  owner_scope?: string
+  owner_id?: number
   // Multi-key specific
   multi_key_mode?: 'single' | 'batch' | 'multi_to_single'
   multi_key_type?: 'random' | 'polling'

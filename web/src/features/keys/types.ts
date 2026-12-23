@@ -47,6 +47,10 @@ export const apiKeySchema = z.object({
   model_limits: z.string().nullish().default(''),
   allow_ips: z.string().nullish().default(''),
   allow_user_quota_query: z.boolean().optional().default(false),
+  organization_id: z.number().optional(),
+  team_id: z.number().optional(),
+  project_id: z.number().optional(),
+  is_service_account: z.boolean().optional(),
 })
 
 export type ApiKey = z.infer<typeof apiKeySchema>
@@ -96,6 +100,10 @@ export interface ApiKeyFormData {
   group: string
   auto_groups: string[]
   cross_group_retry: boolean
+  organization_id: number
+  team_id: number
+  project_id: number
+  is_service_account: boolean
 }
 
 export interface TokenAutoGroupsConfig {

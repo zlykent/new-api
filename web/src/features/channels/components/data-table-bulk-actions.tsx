@@ -32,6 +32,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -61,6 +63,7 @@ export function DataTableBulkActions<TData>({
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [tagValue, setTagValue] = useState('')
   const currentUser = useAuthStore((s) => s.auth.user)
+  const isAdmin = useIsGlobalAdmin()
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -68,6 +71,14 @@ export function DataTableBulkActions<TData>({
   )
 
   const selectedRows = table.getFilteredSelectedRowModel().rows
+  // 选中项包含公共渠道等不可管理资源时，非全局管理员不能批量操作。
+  const hasUnmanageableSelection = selectedRows.some(
+    (row) =>
+      !canManageResourceScope((row.original as Channel).owner_scope, isAdmin)
+  )
+  const canOperateSelection =
+    selectedRows.length > 0 && !hasUnmanageableSelection
+  const canDeleteSelection = canOperateSelection && canEditSensitive
   const selectedIds = selectedRows.reduce<number[]>((ids, row) => {
     const id = (row.original as Channel).id
 
@@ -83,15 +94,17 @@ export function DataTableBulkActions<TData>({
   }
 
   const handleEnableAll = () => {
+    if (!canOperateSelection) return
     handleBatchEnable(selectedIds, queryClient, handleClearSelection)
   }
 
   const handleDisableAll = () => {
+    if (!canOperateSelection) return
     handleBatchDisable(selectedIds, queryClient, handleClearSelection)
   }
 
   const handleDeleteAll = () => {
-    if (!canEditSensitive) return
+    if (!canDeleteSelection) return
     handleBatchDelete(selectedIds, queryClient, () => {
       setShowDeleteConfirm(false)
       handleClearSelection()
@@ -99,6 +112,7 @@ export function DataTableBulkActions<TData>({
   }
 
   const handleSetTag = () => {
+    if (!canOperateSelection) return
     handleBatchSetTag(selectedIds, tagValue || null, queryClient, () => {
       setShowTagDialog(false)
       setTagValue('')
@@ -116,9 +130,17 @@ export function DataTableBulkActions<TData>({
                 variant='outline'
                 size='icon'
                 onClick={handleEnableAll}
-                className='size-8'
+                aria-disabled={!canOperateSelection}
+                className={cn(
+                  'size-8',
+                  !canOperateSelection && 'cursor-not-allowed opacity-50'
+                )}
                 aria-label={t('Enable selected channels')}
-                title={t('Enable selected channels')}
+                title={
+                  canOperateSelection
+                    ? t('Enable selected channels')
+                    : t('No permission to perform this action')
+                }
               />
             }
           >
@@ -137,9 +159,17 @@ export function DataTableBulkActions<TData>({
                 variant='outline'
                 size='icon'
                 onClick={handleDisableAll}
-                className='size-8'
+                aria-disabled={!canOperateSelection}
+                className={cn(
+                  'size-8',
+                  !canOperateSelection && 'cursor-not-allowed opacity-50'
+                )}
                 aria-label={t('Disable selected channels')}
-                title={t('Disable selected channels')}
+                title={
+                  canOperateSelection
+                    ? t('Disable selected channels')
+                    : t('No permission to perform this action')
+                }
               />
             }
           >
@@ -157,10 +187,21 @@ export function DataTableBulkActions<TData>({
               <Button
                 variant='outline'
                 size='icon'
-                onClick={() => setShowTagDialog(true)}
-                className='size-8'
+                onClick={() => {
+                  if (!canOperateSelection) return
+                  setShowTagDialog(true)
+                }}
+                aria-disabled={!canOperateSelection}
+                className={cn(
+                  'size-8',
+                  !canOperateSelection && 'cursor-not-allowed opacity-50'
+                )}
                 aria-label={t('Set tag for selected channels')}
-                title={t('Set tag for selected channels')}
+                title={
+                  canOperateSelection
+                    ? t('Set tag for selected channels')
+                    : t('No permission to perform this action')
+                }
               />
             }
           >
@@ -181,17 +222,17 @@ export function DataTableBulkActions<TData>({
                 variant='destructive'
                 size='icon'
                 onClick={() => {
-                  if (!canEditSensitive) return
+                  if (!canDeleteSelection) return
                   setShowDeleteConfirm(true)
                 }}
-                aria-disabled={!canEditSensitive}
+                aria-disabled={!canDeleteSelection}
                 className={cn(
                   'size-8',
-                  !canEditSensitive && 'cursor-not-allowed opacity-50'
+                  !canDeleteSelection && 'cursor-not-allowed opacity-50'
                 )}
                 aria-label={t('Delete selected channels')}
                 title={
-                  canEditSensitive
+                  canDeleteSelection
                     ? t('Delete selected channels')
                     : t('No permission to perform this action')
                 }
@@ -203,7 +244,7 @@ export function DataTableBulkActions<TData>({
           </TooltipTrigger>
           <TooltipContent>
             <p>
-              {canEditSensitive
+              {canDeleteSelection
                 ? t('Delete selected channels')
                 : t('No permission to perform this action')}
             </p>
@@ -277,7 +318,7 @@ export function DataTableBulkActions<TData>({
             <Button
               variant='destructive'
               onClick={handleDeleteAll}
-              disabled={!canEditSensitive}
+              disabled={!canDeleteSelection}
             >
               {t('Delete')}
             </Button>

@@ -19,6 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 import { z } from 'zod'
 
+import {
+  normalizeOwnerId,
+  normalizeResourceScope,
+} from '@/features/tenants/lib/resource-scope'
 import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import type { SubscriptionPlan, PlanPayload } from '../types'
@@ -50,6 +54,8 @@ export function getPlanFormSchema(t: TFunction) {
     stripe_price_id: z.string().optional(),
     creem_product_id: z.string().optional(),
     waffo_pancake_product_id: z.string().optional(),
+    owner_scope: z.string().default('public'),
+    owner_id: z.coerce.number().default(0),
   })
 }
 
@@ -75,6 +81,8 @@ export const PLAN_FORM_DEFAULTS: PlanFormValues = {
   stripe_price_id: '',
   creem_product_id: '',
   waffo_pancake_product_id: '',
+  owner_scope: 'public',
+  owner_id: 0,
 }
 
 export function planToFormValues(plan: SubscriptionPlan): PlanFormValues {
@@ -98,6 +106,8 @@ export function planToFormValues(plan: SubscriptionPlan): PlanFormValues {
     stripe_price_id: plan.stripe_price_id || '',
     creem_product_id: plan.creem_product_id || '',
     waffo_pancake_product_id: plan.waffo_pancake_product_id || '',
+    owner_scope: normalizeResourceScope(plan.owner_scope),
+    owner_id: normalizeOwnerId(plan.owner_scope, plan.owner_id),
   }
 }
 
@@ -119,6 +129,8 @@ export function formValuesToPlanPayload(values: PlanFormValues): PlanPayload {
       total_amount: parseQuotaFromDollars(Number(values.total_amount || 0)),
       upgrade_group: values.upgrade_group || '',
       downgrade_group: values.downgrade_group || '',
+      owner_scope: normalizeResourceScope(values.owner_scope),
+      owner_id: normalizeOwnerId(values.owner_scope, values.owner_id),
     },
   }
 }

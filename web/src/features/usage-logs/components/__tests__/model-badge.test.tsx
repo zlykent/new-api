@@ -31,7 +31,17 @@ import { ModelBadge } from '../model-badge'
 const providers = [
   {
     category: 'Perplexity',
-    models: ['perplexity/sonar-pro', 'llama-3.1-sonar-small-128k-online'],
+    models: [
+      'perplexity/sonar-pro',
+      'llama-3.1-sonar-small-128k-online',
+      'pplx-70b-online',
+      'sonar',
+      'r1-1776',
+    ],
+  },
+  {
+    category: 'Cloudflare',
+    models: ['clef', 'clef:27b', '@cf/meta/llama-3.1-8b-instruct'],
   },
   {
     category: 'NVIDIA',
@@ -39,6 +49,7 @@ const providers = [
       'nvidia/llama-3.1-nemotron-70b-instruct',
       'nvidia.nemotron',
       'nemotron-mini',
+      'nvidia/cosmos-predict',
     ],
   },
   {
@@ -73,6 +84,7 @@ const providers = [
       'openai/o3:latest',
       'o3.preview',
       'vendor-o3',
+      'gpt4',
     ],
   },
   {
@@ -91,6 +103,8 @@ const providers = [
       'nano-banana',
       'palm-2',
       'google/aqa',
+      'google/lyria-3',
+      'text-bison',
     ],
   },
   {
@@ -123,7 +137,7 @@ const providers = [
       'alibaba/wan-2.6',
     ],
   },
-  { category: 'Moonshot', models: ['moonshot-v1', 'moonshot', 'kimi-k2'] },
+  { category: 'Moonshot', models: ['moonshot-v1', 'moonshot', 'kimi-k2', 'kimi'] },
   {
     category: 'MiniMax',
     models: [
@@ -133,6 +147,7 @@ const providers = [
       't2v-01',
       'i2v-01-live',
       's2v-01',
+      'speech-02-hd',
     ],
   },
   {
@@ -144,6 +159,9 @@ const providers = [
       'seedance-1',
       'seedream-4',
       'seed-1-6',
+      'seed-2-0',
+      'seed-oss-36b',
+      'bytedance/seed-1.6',
     ],
   },
   {
@@ -158,29 +176,50 @@ const providers = [
       'cogvideo',
       'glm_4',
       'glm',
+      'z-ai/glm-4.6',
+      'codegeex-4',
     ],
   },
-  { category: 'Baidu', models: ['ernie-4', 'baidu/custom', 'wenxin'] },
+  {
+    category: 'Baidu',
+    models: ['ernie-4', 'baidu/custom', 'wenxin', 'qianfan/ernie-4.5'],
+  },
   {
     category: 'Yi',
-    models: ['yi-large', '01-ai/yi-34b', 'yi_34b', 'yi', 'vendor-yi-large'],
+    models: [
+      'yi-large',
+      '01-ai/yi-34b',
+      'yi_34b',
+      'yi',
+      'vendor-yi-large',
+      'lingyiwanwu/yi-large',
+    ],
   },
   {
     category: 'iFlytek',
     label: 'iFlyTek',
-    models: ['spark', 'spark-max', 'sparkdesk-v3', 'iflytek/custom'],
+    models: [
+      'spark',
+      'spark-max',
+      'sparkdesk-v3',
+      'iflytek/custom',
+      'xinghuo-v4',
+    ],
   },
   {
     category: 'Tencent',
     models: ['hunyuan-pro', 'tencent/custom', 'hy3-preview', 'hy'],
   },
   { category: 'Baichuan', models: ['baichuan2'] },
-  { category: 'InternLM', models: ['internlm3'] },
+  {
+    category: 'InternLM',
+    models: ['internlm3', 'internvl2-8b', 'intern-s1'],
+  },
   {
     category: 'StepFun',
-    models: ['step-3', 'step-tts-mini', 'stepfun/custom'],
+    models: ['step-3', 'step-tts-mini', 'stepfun/custom', 'step3'],
   },
-  { category: 'MiMo', models: ['mimo-v2', 'xiaomi/custom'] },
+  { category: 'MiMo', models: ['mimo-v2', 'xiaomi/custom', 'mimo'] },
   {
     category: 'Mistral',
     models: [
@@ -190,6 +229,8 @@ const providers = [
       'ministral-8b',
       'pixtral-12b',
       'magistral-medium',
+      'devstral-small',
+      'voxtral-mini',
     ],
   },
   {
@@ -203,6 +244,8 @@ const providers = [
       'meta/muse-spark-1.3-contributor',
       'muse-spark-1.3',
       'meta/muse-spark-1.2',
+      'llama',
+      'facebook/opt-125m',
     ],
   },
   {
@@ -213,17 +256,28 @@ const providers = [
       'c4ai-aya-expanse',
       'aya-23',
       'command',
+      'command-a',
     ],
   },
-  { category: 'Jina', models: ['jinaai/custom', 'jina-embeddings-v3'] },
-  { category: 'BAAI', models: ['baai/bge-m3', 'bge-large'] },
+  { category: 'Jina', models: ['jinaai/custom', 'jina-embeddings-v3', 'jina'] },
+  { category: 'BAAI', models: ['baai/bge-m3', 'bge-large', 'baai-custom'] },
   {
     category: 'Black Forest Labs',
-    models: ['black-forest-labs/flux.1-dev', 'flux.1-pro'],
+    models: [
+      'black-forest-labs/flux.1-dev',
+      'flux.1-pro',
+      'flux-schnell',
+    ],
   },
   {
     category: 'Microsoft',
-    models: ['microsoft/phi-4', 'phi-4', 'phi_3', 'phi'],
+    models: [
+      'microsoft/phi-4',
+      'phi-4',
+      'phi_3',
+      'phi',
+      'wizardlm-2-8x22b',
+    ],
   },
   {
     category: 'Amazon',
@@ -237,18 +291,111 @@ const providers = [
       'stable-diffusion-xl',
       'stable-image-ultra',
       'sdxl-turbo',
+      'sd3-medium',
+      'stablelm-2',
+      'stable-audio-2',
     ],
   },
   { category: 'Nous Research', models: ['nousresearch/hermes-3', 'hermes-3'] },
   { category: '360 AI', models: ['360gpt-pro', '360zhinao'] },
   {
     category: 'Midjourney',
-    models: ['midjourney', 'mj_imagine', 'mj-blend', 'swap_face'],
+    models: [
+      'midjourney',
+      'mj_imagine',
+      'mj-blend',
+      'swap_face',
+      'niji-6',
+    ],
   },
-  { category: 'Kling', models: ['kling-v2'] },
+  { category: 'Kling', models: ['kling-v2', 'keling-v1'] },
   { category: 'Vidu', models: ['vidu-q2'] },
   { category: 'Suno', models: ['suno-v4'] },
-  { category: 'Jimeng', models: ['jimeng-v3'] },
+  { category: 'Jimeng', models: ['jimeng-v3', 'dreamina-3.0'] },
+  {
+    category: 'LLaVA',
+    models: ['llava-1.5', 'llava-onevision'],
+  },
+  { category: 'RWKV', models: ['rwkv-6'] },
+  {
+    category: 'Databricks',
+    models: ['dbrx-instruct', 'databricks/dbrx'],
+  },
+  { category: 'Kolors', models: ['kolors-1.0'] },
+  {
+    category: 'Luma',
+    models: ['luma/ray-2', 'ray-flash-2', 'photon-1'],
+  },
+  {
+    category: 'Runway',
+    models: ['runway/gen-3-alpha', 'gen4_turbo', 'act-two'],
+  },
+  { category: 'Pika', models: ['pika-2.2'] },
+  { category: 'Ideogram', models: ['ideogram-v2'] },
+  { category: 'Recraft', models: ['recraft-v3'] },
+  {
+    category: 'ElevenLabs',
+    models: ['eleven_multilingual_v2', 'elevenlabs/tts'],
+  },
+  { category: 'Udio', models: ['udio-130', 'udio/v1'] },
+  {
+    category: 'Fish Audio',
+    models: ['fish-speech-1.5', 'fishaudio/custom'],
+  },
+  { category: 'Voyage', models: ['voyage-3', 'voyage-code-3'] },
+  {
+    category: 'Ant Group',
+    models: ['inclusionai/ling-1t', 'Ling-flash-2.0', 'ring-1t'],
+  },
+  {
+    category: 'LongCat',
+    models: ['longcat-flash', 'meituan/longcat'],
+  },
+  {
+    category: 'SenseNova',
+    models: ['SenseNova-V6', 'sensechat-5'],
+  },
+  {
+    category: 'Skywork',
+    models: ['skywork-13b', 'kunlun/skywork'],
+  },
+  { category: 'Tiangong', models: ['tiangong-2'] },
+  { category: 'Huawei', models: ['huawei/pangu', 'pangu-7b'] },
+  { category: 'IBM', models: ['ibm/granite-3', 'granite-3.1-8b-instruct'] },
+  { category: 'LG', models: ['LGAI-EXAONE/EXAONE-3.5', 'exaone-4.0'] },
+  {
+    category: 'Upstage',
+    models: ['upstage/solar-pro', 'solar-mini'],
+  },
+  { category: 'Arcee', models: ['arcee/afm-4.5b'] },
+  { category: 'TII', models: ['tiiuae/falcon3-7b', 'falcon-180b'] },
+  {
+    category: 'Aleph Alpha',
+    models: ['aleph-alpha/pharia-1', 'luminous-base'],
+  },
+  { category: 'Inflection', models: ['inflection-3-productivity'] },
+  {
+    category: 'Liquid',
+    models: ['liquidai/LFM2-1.2B', 'lfm-2.5-1.2b'],
+  },
+  { category: 'Reka', models: ['reka-flash', 'rekavision'] },
+  { category: 'Sakana', models: ['sakana/fugu'] },
+  {
+    category: 'Ai2',
+    models: ['allenai/OLMo-2-7B', 'Molmo-7B', 'Tülu-3-8B'],
+  },
+  {
+    category: 'Hugging Face',
+    models: ['HuggingFaceTB/SmolLM2-1.7B', 'zephyr-7b-beta'],
+  },
+  {
+    category: 'Snowflake',
+    models: ['snowflake-arctic-embed', 'arctic-embed-m'],
+  },
+  {
+    category: 'Lightricks',
+    models: ['ltx-video-13b', 'lightricks/ltx-video'],
+  },
 ]
 
 it.each(
@@ -286,6 +433,27 @@ it.each([
   const { container } = render(<ModelBadge modelName={model} />)
   expect(container.querySelector('svg, img')).toBeNull()
   expect(container.querySelector('[aria-hidden="true"]')).not.toBeNull()
+})
+
+it.each([
+  ['MiniCPM-V-2_6', 'OpenBMB'],
+  ['nomic-embed-text', 'Nomic'],
+  ['pythia-6.9b', 'EleutherAI'],
+])(
+  'groups iconless provider family %s under %s with the dot fallback',
+  (model, category) => {
+    expect(getModelCategory(model)).toBe(category)
+    const { container } = render(<ModelBadge modelName={model} />)
+    expect(container.querySelector('svg, img')).toBeNull()
+    expect(container.querySelector('[aria-hidden="true"]')).not.toBeNull()
+  }
+)
+
+it('falls back to the vendor namespace for unknown provider prefixes', () => {
+  expect(getModelCategory('Acme/custom-model')).toBe('Acme')
+  const { container } = render(<ModelBadge modelName='Acme/custom-model' />)
+  expect(screen.getByText('Acme/custom-model')).toBeVisible()
+  expect(container.querySelector('svg, img')).toBeNull()
 })
 
 it('preserves model names and input order when grouping models', () => {

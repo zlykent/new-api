@@ -231,8 +231,8 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
-	query := model.DB.Model(&model.Channel{})
+func buildChannelListQuery(base *gorm.DB, group string, statusFilter int, typeFilter int) *gorm.DB {
+	query := base.Model(&model.Channel{})
 	query = model.ApplyChannelGroupFilter(query, group)
 	query = applyChannelStatusFilter(query, statusFilter)
 	if typeFilter >= 0 {
@@ -275,6 +275,12 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 }
 
 func GetAllChannels(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	// Session 使 scopedBase 可安全复用：每次派生查询都会克隆语句，避免排序/分页条件泄漏到后续统计查询。
+	scopedBase := membership.ApplyManagedScope(model.DB.Model(&model.Channel{})).Session(&gorm.Session{})
 	pageInfo := common.GetPageQuery(c)
 	channelData := make([]*model.Channel, 0)
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
@@ -296,13 +302,13 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(scopedBase, groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
 			return
 		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		total, err = model.CountChannelTags(buildChannelListQuery(scopedBase, groupFilter, statusFilter, typeFilter))
 		if err != nil {
 			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count tags. Please try again later")
@@ -313,7 +319,7 @@ func GetAllChannels(c *gin.Context) {
 				continue
 			}
 			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
+			err := sortOptions.Apply(buildChannelListQuery(scopedBase, groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
 				Omit("key").
 				Find(&tagChannels).Error
 			if err != nil {
@@ -324,13 +330,13 @@ func GetAllChannels(c *gin.Context) {
 			channelData = append(channelData, tagChannels...)
 		}
 	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
+		if err := buildChannelListQuery(scopedBase, groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
 			common.SysError(common.LogText("failed to count channels: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count channels. Please try again later")
 			return
 		}
 
-		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
+		err := sortOptions.Apply(buildChannelListQuery(scopedBase, groupFilter, statusFilter, typeFilter)).
 			Limit(pageInfo.GetPageSize()).
 			Offset(pageInfo.GetStartIdx()).
 			Omit("key").
@@ -342,7 +348,7 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
-	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
+	countQuery := buildChannelListQuery(scopedBase, groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
 		Count int64
@@ -427,6 +433,13 @@ func FetchUpstreamModels(c *gin.Context) {
 }
 
 func FixChannelsAbilities(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	success, fails, err := model.FixAbility()
 	if err != nil {
 		common.ApiError(c, err)
@@ -443,6 +456,12 @@ func FixChannelsAbilities(c *gin.Context) {
 }
 
 func SearchChannels(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	// Session 使 scopedBase 可安全复用：每次派生查询都会克隆语句，避免标签循环中的条件累积。
+	scopedBase := membership.ApplyManagedScope(model.DB.Model(&model.Channel{})).Session(&gorm.Session{})
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
@@ -461,7 +480,7 @@ func SearchChannels(c *gin.Context) {
 		for _, tag := range tags {
 			if tag != nil && *tag != "" {
 				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
+				err := sortOptions.Apply(buildChannelListQuery(scopedBase, group, -1, -1).Where("tag = ?", *tag)).
 					Omit("key").
 					Find(&tagChannels).Error
 				if err != nil {
@@ -476,6 +495,15 @@ func SearchChannels(c *gin.Context) {
 		if err != nil {
 			common.ApiError(c, err)
 			return
+		}
+		if !membership.All {
+			filteredChannels := make([]*model.Channel, 0, len(channels))
+			for _, channel := range channels {
+				if membership.CanViewManaged(channel.OwnerScope, channel.OwnerId) {
+					filteredChannels = append(filteredChannels, channel)
+				}
+			}
+			channels = filteredChannels
 		}
 		channelData = channels
 	}
@@ -878,6 +906,20 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
+	// 校验并归一化渠道归属：非全局管理员只能把渠道创建在自己可管理的组织、团队或项目下。
+	if addChannelRequest.Channel != nil {
+		membership, ok := loadRequestTenantScope(c)
+		if !ok {
+			return
+		}
+		ownerScope, ownerId, resolved := resolveManagedResourceScope(c, membership, addChannelRequest.Channel.OwnerScope, addChannelRequest.Channel.OwnerId)
+		if !resolved {
+			return
+		}
+		addChannelRequest.Channel.OwnerScope = ownerScope
+		addChannelRequest.Channel.OwnerId = ownerId
+	}
+
 	baseURLFromPluginDefault := addChannelRequest.Channel != nil &&
 		addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin &&
 		(addChannelRequest.Channel.BaseURL == nil || strings.TrimSpace(*addChannelRequest.Channel.BaseURL) == "")
@@ -1053,6 +1095,13 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	var ids []int
 	if err := model.DB.Model(&model.Channel{}).
 		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
@@ -1107,6 +1156,13 @@ func DisableTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !ensureTagChannelsManageable(c, membership, channelTag.Tag) {
+		return
+	}
 	channels, err := model.GetChannelsByTag(channelTag.Tag, false, false)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1137,6 +1193,13 @@ func EnableTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !ensureTagChannelsManageable(c, membership, channelTag.Tag) {
+		return
+	}
 	err = model.EnableChannelByTag(channelTag.Tag)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1162,6 +1225,13 @@ func EditTagChannels(c *gin.Context) {
 	}
 	if channelTag.Tag == "" {
 		common.ApiErrorT(c, "Tag cannot be empty")
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !ensureTagChannelsManageable(c, membership, channelTag.Tag) {
 		return
 	}
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
@@ -1211,6 +1281,13 @@ func DeleteChannelBatch(c *gin.Context) {
 	err := c.ShouldBindJSON(&channelBatch)
 	if err != nil || len(channelBatch.Ids) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !ensureChannelsManageable(c, membership, channelBatch.Ids) {
 		return
 	}
 	var revoked []*model.Channel
@@ -1277,6 +1354,42 @@ func UpdateChannel(c *gin.Context) {
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
 
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	originChannel, err := model.GetChannelById(channel.Id, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !checkResourceScopeManage(c, membership, originChannel.OwnerScope, originChannel.OwnerId) {
+		return
+	}
+	// 归属变更同时校验新旧归属：原归属必须可管理（上方已校验），新归属也必须在可管理范围内。
+	_, scopeProvided := requestData["owner_scope"]
+	_, ownerIdProvided := requestData["owner_id"]
+	newOwnerScope, newOwnerId := originChannel.OwnerScope, originChannel.OwnerId
+	if scopeProvided || ownerIdProvided {
+		scopeInput := originChannel.OwnerScope
+		if scopeProvided {
+			scopeInput = channel.OwnerScope
+		}
+		ownerIdInput := 0
+		if ownerIdProvided {
+			ownerIdInput = channel.OwnerId
+		} else if scopeProvided && strings.EqualFold(strings.TrimSpace(channel.OwnerScope), strings.TrimSpace(originChannel.OwnerScope)) {
+			ownerIdInput = originChannel.OwnerId
+		}
+		resolvedScope, resolvedId, resolved := resolveManagedResourceScope(c, membership, scopeInput, ownerIdInput)
+		if !resolved {
+			return
+		}
+		newOwnerScope, newOwnerId = resolvedScope, resolvedId
+	}
+	channel.OwnerScope = newOwnerScope
+	channel.OwnerId = newOwnerId
+
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
@@ -1294,11 +1407,6 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	originChannel, err := model.GetChannelById(channel.Id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
@@ -1480,10 +1588,23 @@ func UpdateChannel(c *gin.Context) {
 		}
 		keyAfter = stored.Key
 	}
+	displayOwnerScope, displayOwnerId := channel.OwnerScope, channel.OwnerId
 	err = channel.Update()
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	// Channel.Update 使用 Updates 忽略零值并重新读回记录，归属切换到公共等默认值时必须显式写入。
+	if displayOwnerScope != originChannel.OwnerScope || displayOwnerId != originChannel.OwnerId {
+		if err := model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).UpdateColumns(map[string]any{
+			"owner_scope": displayOwnerScope,
+			"owner_id":    displayOwnerId,
+		}).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		channel.OwnerScope = displayOwnerScope
+		channel.OwnerId = displayOwnerId
 	}
 	model.InitChannelCache()
 	if proxyChanged {
@@ -1505,6 +1626,9 @@ func UpdateChannel(c *gin.Context) {
 	}
 	if !equalStringPtr(channel.BaseURL, originChannel.BaseURL) {
 		changedFields = append(changedFields, "base_url")
+	}
+	if displayOwnerScope != originChannel.OwnerScope || displayOwnerId != originChannel.OwnerId {
+		changedFields = append(changedFields, "owner_scope")
 	}
 	if keyChanged {
 		changedFields = append(changedFields, "key")
@@ -1561,6 +1685,13 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	req := ChannelStatusBatchRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil || len(req.Ids) == 0 || !isManageableChannelStatus(req.Status) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !ensureChannelsManageable(c, membership, req.Ids) {
 		return
 	}
 	changedCount := 0
@@ -1741,6 +1872,22 @@ func FetchModels(c *gin.Context) {
 		return
 	}
 
+	// 指定已有渠道时要求当前用户可管理该渠道。
+	if req.ChannelID > 0 {
+		membership, ok := loadRequestTenantScope(c)
+		if !ok {
+			return
+		}
+		savedChannel, err := model.GetChannelById(req.ChannelID, false)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if !checkResourceScopeManage(c, membership, savedChannel.OwnerScope, savedChannel.OwnerId) {
+			return
+		}
+	}
+
 	var channel *model.Channel
 	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
 		var err error
@@ -1794,6 +1941,13 @@ func BatchSetChannelTag(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !ensureChannelsManageable(c, membership, channelBatch.Ids) {
+		return
+	}
 	err = model.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1818,6 +1972,11 @@ func GetTagModels(c *gin.Context) {
 		return
 	}
 
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+
 	channels, err := model.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -1832,6 +1991,10 @@ func GetTagModels(c *gin.Context) {
 
 	// Find the longest models string among all channels with the given tag
 	for _, channel := range channels {
+		// 仅统计当前用户可管理范围内的渠道，避免泄露其他租户的模型配置。
+		if !membership.CanManage(channel.OwnerScope, channel.OwnerId) {
+			continue
+		}
 		if channel.Models != "" {
 			currentModels := strings.Split(channel.Models, ",")
 			if len(currentModels) > maxLength {
@@ -1967,6 +2130,13 @@ func ManageMultiKeys(c *gin.Context) {
 	channel, err := model.GetChannelById(request.ChannelId, true)
 	if err != nil {
 		common.ApiErrorT(c, "Channel does not exist")
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !checkResourceScopeManage(c, membership, channel.OwnerScope, channel.OwnerId) {
 		return
 	}
 
@@ -2430,6 +2600,13 @@ func OllamaPullModel(c *gin.Context) {
 		})
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !checkResourceScopeManage(c, membership, channel.OwnerScope, channel.OwnerId) {
+		return
+	}
 
 	// 检查是否是 Ollama 渠道
 	if channel.Type != constant.ChannelTypeOllama {
@@ -2491,6 +2668,13 @@ func OllamaPullModelStream(c *gin.Context) {
 			"success": false,
 			"message": "Channel not found",
 		})
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !checkResourceScopeManage(c, membership, channel.OwnerScope, channel.OwnerId) {
 		return
 	}
 
@@ -2574,6 +2758,13 @@ func OllamaDeleteModel(c *gin.Context) {
 			"success": false,
 			"message": "Channel not found",
 		})
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !checkResourceScopeManage(c, membership, channel.OwnerScope, channel.OwnerId) {
 		return
 	}
 

@@ -52,6 +52,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -88,17 +90,21 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { setOpen, setCurrentRow, upstream } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const isAdmin = useIsGlobalAdmin()
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
 
   const isEnabled = isChannelEnabled(channel)
   const isMultiKey = isMultiKeyChannel(channel)
+  // 公共渠道对非全局管理员只读，租户范围渠道由后端校验管理权限。
+  const canManage = canManageResourceScope(channel.owner_scope, isAdmin)
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const canDelete = canManage && canEditSensitive
 
   const handleEdit = () => {
     setCurrentRow(channel)
@@ -175,6 +181,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               <Button
                 variant='ghost'
                 size='icon-sm'
+                disabled={!canManage}
                 onClick={(e) => {
                   e.stopPropagation()
                   handleEdit()
@@ -196,7 +203,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               variant='ghost'
               size='icon-sm'
               onClick={handleDirectTest}
-              disabled={isTesting}
+              disabled={isTesting || !canManage}
               aria-label={t('Test Connection')}
             />
           }
@@ -217,6 +224,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               <Button
                 variant='ghost'
                 size='icon-sm'
+                disabled={!canManage}
                 onClick={(e) => {
                   e.stopPropagation()
                   handleTest()
@@ -238,7 +246,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               variant='ghost'
               size='icon-sm'
               onClick={handleToggleStatus}
-              disabled={isTogglingStatus}
+              disabled={isTogglingStatus || !canManage}
               aria-label={isEnabled ? t('Disable') : t('Enable')}
               className={
                 isEnabled
@@ -269,7 +277,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
           {layout === 'card' && (
-            <DropdownMenuItem onClick={handleEdit}>
+            <DropdownMenuItem
+              disabled={!canManage}
+              onClick={canManage ? handleEdit : undefined}
+            >
               {t('Edit')}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
@@ -278,7 +289,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Test Connection */}
-          <DropdownMenuItem onClick={handleTest}>
+          <DropdownMenuItem
+            disabled={!canManage}
+            onClick={canManage ? handleTest : undefined}
+          >
             {t('Test Connection')}
             <DropdownMenuShortcut>
               <PlugZap size={16} />
@@ -287,7 +301,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Query Balance */}
           {balanceQueryable && (
-            <DropdownMenuItem onClick={handleQueryBalance}>
+            <DropdownMenuItem
+              disabled={!canManage}
+              onClick={canManage ? handleQueryBalance : undefined}
+            >
               {t('Query Balance')}
               <DropdownMenuShortcut>
                 <DollarSign size={16} />
@@ -296,7 +313,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Fetch Models */}
-          <DropdownMenuItem onClick={handleFetchModels}>
+          <DropdownMenuItem
+            disabled={!canManage}
+            onClick={canManage ? handleFetchModels : undefined}
+          >
             {t('Fetch Models')}
             <DropdownMenuShortcut>
               <Download size={16} />
@@ -306,7 +326,12 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           {/* Detect Upstream Updates (only for fetchable channel types) */}
           {modelFetchable && (
             <DropdownMenuItem
-              onClick={() => upstream.detectChannelUpdates(channel)}
+              disabled={!canManage}
+              onClick={
+                canManage
+                  ? () => upstream.detectChannelUpdates(channel)
+                  : undefined
+              }
             >
               {t('Upstream Updates')}
               <DropdownMenuShortcut>
@@ -317,7 +342,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Ollama Models (only for Ollama channels) */}
           {channel.type === 4 && (
-            <DropdownMenuItem onClick={handleManageOllamaModels}>
+            <DropdownMenuItem
+              disabled={!canManage}
+              onClick={canManage ? handleManageOllamaModels : undefined}
+            >
               {t('Manage Ollama Models')}
               <DropdownMenuShortcut>
                 <Boxes size={16} />
@@ -329,15 +357,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Copy Channel */}
           <DropdownMenuItem
-            disabled={!canEditSensitive}
-            onClick={canEditSensitive ? handleCopy : undefined}
+            disabled={!canDelete}
+            onClick={canDelete ? handleCopy : undefined}
           >
             {t('Copy Channel')}
             <DropdownMenuShortcut>
               <Copy size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
-          {!canEditSensitive && (
+          {!canDelete && (
             <DropdownMenuItem disabled className='text-xs normal-case'>
               {t('No permission to perform this action')}
             </DropdownMenuItem>
@@ -345,7 +373,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Manage Keys (only for multi-key channels) */}
           {isMultiKey && (
-            <DropdownMenuItem onClick={handleManageKeys}>
+            <DropdownMenuItem
+              disabled={!canManage}
+              onClick={canManage ? handleManageKeys : undefined}
+            >
               {t('Manage Keys')}
               <DropdownMenuShortcut>
                 <Key size={16} />
@@ -357,10 +388,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Delete */}
           <DropdownMenuItem
-            disabled={!canEditSensitive}
+            disabled={!canDelete}
             onSelect={(e) => {
               e.preventDefault()
-              if (!canEditSensitive) return
+              if (!canDelete) return
               setDeleteConfirmOpen(true)
             }}
             className='text-destructive focus:text-destructive'
@@ -384,7 +415,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         confirmText={t('Delete')}
         destructive
         handleConfirm={() => {
-          if (!canEditSensitive) return
+          if (!canDelete) return
           handleDeleteChannel(channel.id, queryClient)
           setDeleteConfirmOpen(false)
         }}

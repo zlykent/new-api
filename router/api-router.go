@@ -186,13 +186,17 @@ func SetApiRouter(router *gin.Engine) {
 			subscriptionRoute.POST("/creem/pay", middleware.CriticalRateLimit(), controller.SubscriptionRequestCreemPay)
 			subscriptionRoute.POST("/waffo-pancake/pay", middleware.CriticalRateLimit(), controller.SubscriptionRequestWaffoPancakePay)
 		}
+		subscriptionPlanAdminRoute := apiRouter.Group("/subscription/admin")
+		subscriptionPlanAdminRoute.Use(middleware.TenantManagerAuth())
+		{
+			subscriptionPlanAdminRoute.GET("/plans", controller.AdminListSubscriptionPlans)
+			subscriptionPlanAdminRoute.POST("/plans", controller.AdminCreateSubscriptionPlan)
+			subscriptionPlanAdminRoute.PUT("/plans/:id", controller.AdminUpdateSubscriptionPlan)
+			subscriptionPlanAdminRoute.PATCH("/plans/:id", controller.AdminUpdateSubscriptionPlanStatus)
+		}
 		subscriptionAdminRoute := apiRouter.Group("/subscription/admin")
 		subscriptionAdminRoute.Use(middleware.AdminAuth())
 		{
-			subscriptionAdminRoute.GET("/plans", controller.AdminListSubscriptionPlans)
-			subscriptionAdminRoute.POST("/plans", controller.AdminCreateSubscriptionPlan)
-			subscriptionAdminRoute.PUT("/plans/:id", controller.AdminUpdateSubscriptionPlan)
-			subscriptionAdminRoute.PATCH("/plans/:id", controller.AdminUpdateSubscriptionPlanStatus)
 			subscriptionAdminRoute.POST("/bind", controller.AdminBindSubscription)
 			subscriptionAdminRoute.POST("/plans/:id/subscriptions/reset", controller.AdminResetPlanSubscriptions)
 
@@ -305,6 +309,72 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.POST("/batch/keys", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKeysBatch)
 		}
 
+		organizationRoute := apiRouter.Group("/organization")
+		organizationRoute.Use(middleware.UserAuth())
+		{
+			organizationRoute.GET("/", controller.GetOrganizations)
+			organizationRoute.GET("/:id", controller.GetOrganization)
+			organizationRoute.POST("/", controller.CreateOrganization)
+			organizationRoute.PUT("/:id", controller.UpdateOrganization)
+			organizationRoute.DELETE("/:id", controller.DeleteOrganization)
+			organizationRoute.GET("/:id/user-candidates", controller.GetOrganizationUserCandidates)
+			organizationRoute.GET("/:id/members", controller.GetOrganizationMembers)
+			organizationRoute.POST("/:id/members", controller.AddOrganizationMember)
+			organizationRoute.PUT("/:id/members/:user_id", controller.UpdateOrganizationMember)
+			organizationRoute.DELETE("/:id/members/:user_id", controller.DeleteOrganizationMember)
+			organizationRoute.GET("/:id/tokens", controller.GetOrganizationTokens)
+			organizationRoute.GET("/:id/quota/grants", controller.GetOrganizationQuotaGrants)
+			organizationRoute.POST("/:id/quota/topup", controller.TopupOrganizationQuota)
+			organizationRoute.POST("/:id/quota/allocate", controller.AllocateOrganizationQuota)
+			organizationRoute.POST("/:id/quota/reclaim", controller.ReclaimOrganizationQuota)
+		}
+
+		teamRoute := apiRouter.Group("/team")
+		teamRoute.Use(middleware.UserAuth())
+		{
+			teamRoute.GET("/", controller.GetTeams)
+			teamRoute.GET("/:id", controller.GetTeam)
+			teamRoute.POST("/", controller.CreateTeam)
+			teamRoute.PUT("/:id", controller.UpdateTeam)
+			teamRoute.DELETE("/:id", controller.DeleteTeam)
+			teamRoute.POST("/:id/owner", controller.TransferTeamOwner)
+			teamRoute.GET("/:id/user-candidates", controller.GetTeamUserCandidates)
+			teamRoute.GET("/:id/members", controller.GetTeamMembers)
+			teamRoute.POST("/:id/members", controller.AddTeamMember)
+			teamRoute.PUT("/:id/members/:user_id", controller.UpdateTeamMember)
+			teamRoute.DELETE("/:id/members/:user_id", controller.DeleteTeamMember)
+			teamRoute.GET("/:id/tokens", controller.GetTeamTokens)
+			teamRoute.GET("/:id/quota/grants", controller.GetTeamQuotaGrants)
+			teamRoute.POST("/:id/quota/topup", controller.TopupTeamQuota)
+			teamRoute.POST("/:id/quota/allocate", controller.AllocateTeamQuota)
+			teamRoute.POST("/:id/quota/reclaim", controller.ReclaimTeamQuota)
+		}
+
+		projectRoute := apiRouter.Group("/project")
+		projectRoute.Use(middleware.UserAuth())
+		{
+			projectRoute.GET("/", controller.GetProjects)
+			projectRoute.GET("/:id", controller.GetProject)
+			projectRoute.POST("/", controller.CreateProject)
+			projectRoute.PUT("/:id", controller.UpdateProject)
+			projectRoute.DELETE("/:id", controller.DeleteProject)
+			projectRoute.POST("/:id/owner", controller.TransferProjectOwner)
+			projectRoute.GET("/:id/user-candidates", controller.GetProjectUserCandidates)
+			projectRoute.GET("/:id/members", controller.GetProjectMembers)
+			projectRoute.POST("/:id/members", controller.AddProjectMember)
+			projectRoute.PUT("/:id/members/:user_id", controller.UpdateProjectMember)
+			projectRoute.DELETE("/:id/members/:user_id", controller.DeleteProjectMember)
+			projectRoute.GET("/:id/quota/grants", controller.GetProjectQuotaGrants)
+			projectRoute.POST("/:id/quota/allocate", controller.AllocateProjectQuota)
+			projectRoute.POST("/:id/quota/reclaim", controller.ReclaimProjectQuota)
+		}
+
+		modelInfoRoute := apiRouter.Group("/model")
+		modelInfoRoute.Use(middleware.TenantManagerAuth())
+		{
+			modelInfoRoute.GET("/info", controller.GetAdminModelInfo)
+		}
+
 		usageRoute := apiRouter.Group("/usage")
 		usageRoute.Use(middleware.CORS(), middleware.CriticalRateLimit())
 		{
@@ -316,7 +386,7 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		redemptionRoute := apiRouter.Group("/redemption")
-		redemptionRoute.Use(middleware.AdminAuth())
+		redemptionRoute.Use(middleware.TenantManagerAuth())
 		{
 			redemptionRoute.GET("/", controller.GetAllRedemptions)
 			redemptionRoute.GET("/search", controller.SearchRedemptions)
@@ -371,7 +441,8 @@ func SetApiRouter(router *gin.Engine) {
 			logRoute.GET("/token", middleware.TokenAuthReadOnly(), controller.GetLogByKey)
 		}
 		groupRoute := apiRouter.Group("/group")
-		groupRoute.Use(middleware.AdminAuth())
+		// 租户管理员在渠道等管理页面需要按分组筛选，分组名列表只读且不区分归属。
+		groupRoute.Use(middleware.TenantManagerAuth())
 		{
 			groupRoute.GET("/", controller.GetGroups)
 		}
@@ -410,7 +481,7 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		modelsRoute := apiRouter.Group("/models")
-		modelsRoute.Use(middleware.AdminAuth())
+		modelsRoute.Use(middleware.TenantManagerAuth())
 		{
 			modelsRoute.GET("/sync_upstream/preview", controller.SyncUpstreamPreview)
 			modelsRoute.POST("/sync_upstream", controller.SyncUpstreamModels)

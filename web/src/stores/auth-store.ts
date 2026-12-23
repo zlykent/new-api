@@ -25,6 +25,37 @@ export type UserPermissions = {
   sidebar_settings?: boolean
   sidebar_modules?: Record<string, unknown>
   admin_permissions?: AdminCapabilities
+  // 任意组织管理员、团队/项目拥有者及管理员时为 true，用于放通租户资源管理入口。
+  tenant_manager?: boolean
+}
+
+/**
+ * 用户所属组织信息。平台普通用户仅在个人资料中展示所属组织，
+ * 全局管理员与组织管理员据此判断是否显示组织管理入口。
+ */
+export interface UserOrganization {
+  id: number
+  name: string
+  display_name?: string
+  role: string
+}
+
+/**
+ * 用户在组织、团队或项目中持有的管理角色。
+ */
+export type TenantRoleType =
+  | 'organization_admin'
+  | 'team_owner'
+  | 'team_admin'
+  | 'project_owner'
+  | 'project_admin'
+
+export interface UserTenantRole {
+  role: TenantRoleType | string
+  scope: string
+  resource_id: number
+  name: string
+  display_name?: string
 }
 
 export interface AuthUser {
@@ -55,6 +86,8 @@ export interface AuthUser {
   stripe_customer?: string
   sidebar_modules?: string
   permissions?: UserPermissions
+  organization?: UserOrganization | null
+  roles?: UserTenantRole[]
 }
 
 export interface LoginSession {

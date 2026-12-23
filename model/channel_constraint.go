@@ -6,9 +6,11 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"gorm.io/gorm"
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
+	dto.FilterTenantScope,
 	dto.FilterRequestPath,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
@@ -89,8 +91,38 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 	return true
 }
 
+// applyTenantScopeFilter 将租户渠道隔离规则应用到带 channels 表的查询上，
+// 与 channelMatchesFilter 的 FilterTenantScope 语义保持一致。
+func applyTenantScopeFilter(query *gorm.DB, tenant *TenantContext) *gorm.DB {
+	return query.Where(
+		"(COALESCE(channels.owner_scope, '') IN ('', ?) "+
+			"OR (channels.owner_scope = ? AND channels.owner_id > 0 AND channels.owner_id = ?) "+
+			"OR (channels.owner_scope = ? AND channels.owner_id > 0 AND channels.owner_id = ?) "+
+			"OR (channels.owner_scope = ? AND channels.owner_id > 0 AND channels.owner_id = ?))",
+		ResourceScopePublic,
+		ResourceScopeOrganization, tenant.OrganizationIdOf(),
+		ResourceScopeTeam, tenant.TeamIdOf(),
+		ResourceScopeProject, tenant.ProjectIdOf(),
+	)
+}
+
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
+	case dto.FilterTenantScope:
+		// 公共渠道对所有请求开放，租户渠道只匹配相同归属的请求。
+		if ch.IsPublicResourceScope() {
+			return true
+		}
+		switch ch.OwnerScope {
+		case ResourceScopeOrganization:
+			return ch.OwnerId > 0 && ch.OwnerId == filter.TenantOrganizationId
+		case ResourceScopeTeam:
+			return ch.OwnerId > 0 && ch.OwnerId == filter.TenantTeamId
+		case ResourceScopeProject:
+			return ch.OwnerId > 0 && ch.OwnerId == filter.TenantProjectId
+		default:
+			return false
+		}
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true

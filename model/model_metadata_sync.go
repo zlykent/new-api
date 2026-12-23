@@ -79,7 +79,8 @@ func MetadataRecordVersion(local *Model, localVendor, upstreamVendor *Vendor) st
 func GetMetadataSyncState(db *gorm.DB) (map[string]*Model, map[string]*Vendor, error) {
 	var models []*Model
 	var vendors []*Vendor
-	if err := db.Session(&gorm.Session{}).Order("id").Find(&models).Error; err != nil {
+	// 上游元数据同步仅处理公共归属的模型记录。
+	if err := ApplyPublicResourceScope(db.Session(&gorm.Session{}).Model(&Model{})).Order("id").Find(&models).Error; err != nil {
 		return nil, nil, err
 	}
 	if err := db.Session(&gorm.Session{}).Order("id").Find(&vendors).Error; err != nil {
@@ -260,6 +261,8 @@ func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]
 			if update.Create {
 				fields["model_name"] = update.ModelName
 				fields["sync_official"] = 1
+				fields["owner_scope"] = ResourceScopePublic
+				fields["owner_id"] = 0
 				fields["created_time"] = common.GetTimestamp()
 				if err := tx.Model(&Model{}).Create(fields).Error; err != nil {
 					return err

@@ -153,8 +153,8 @@ func channelOwnerName(channelType int) string {
 	return strings.ToLower(constant.GetChannelTypeName(channelType))
 }
 
-func getPreferredModelOwners(modelNames []string, groups []string) map[string]string {
-	channelTypes, err := model.GetPreferredModelOwnerChannelTypes(modelNames, groups)
+func getPreferredModelOwners(modelNames []string, groups []string, tenant *model.TenantContext) map[string]string {
+	channelTypes, err := model.GetPreferredModelOwnerChannelTypesInTenantScope(modelNames, groups, tenant)
 	if err != nil {
 		common.SysLog(common.LogText("GetPreferredModelOwnerChannelTypes error: %v", err))
 		return map[string]string{}
@@ -276,8 +276,9 @@ func ListModels(c *gin.Context, modelType int) {
 		})
 		return
 	}
+	tenant, _ := common.GetContextKeyType[*model.TenantContext](c, constant.ContextKeyTenantInfo)
 	ownerGroups := groups.ownerGroups
-	models := service.GetGroupsEnabledModels(ownerGroups)
+	models := service.GetGroupsEnabledModelsInTenantScope(ownerGroups, tenant)
 	for _, modelName := range models {
 		if !policy.allows(modelName) {
 			continue
@@ -287,7 +288,7 @@ func ListModels(c *gin.Context, modelType int) {
 
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
-		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
+		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups, tenant)
 	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
@@ -362,9 +363,13 @@ func DashboardListModels(c *gin.Context) {
 }
 
 func EnabledListModels(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	c.JSON(200, gin.H{
 		"success": true,
-		"data":    model.GetEnabledModels(),
+		"data":    model.GetEnabledModelsInScope(membership),
 	})
 }
 

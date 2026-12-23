@@ -53,6 +53,8 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { NodeSyncIndicator } from '@/features/system-info/components/node-sync-indicator'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
+import { useMediaQuery } from '@/hooks'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -92,6 +94,8 @@ export function ChannelsPrimaryButtons() {
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
+  const isAdmin = useIsGlobalAdmin()
+  const isCompactHeader = useMediaQuery('(max-width: 639px)')
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -182,112 +186,118 @@ export function ChannelsPrimaryButtons() {
           )}
         </Tooltip>
 
-        {/* More Actions */}
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={<Button variant='outline' size='icon' />}
-            aria-label={t('More actions')}
-          >
-            <MoreHorizontal className='size-4' aria-hidden />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align='end' className='w-56'>
-            {/* Mobile-only: toggle switches */}
-            <DropdownMenuCheckboxItem
-              className='sm:hidden'
-              checked={batchMode}
-              onCheckedChange={handleBatchModeToggle}
+        {/* More Actions：全站级操作仅全局管理员可用，移动端仍保留批量/标签开关 */}
+        {(isAdmin || isCompactHeader) && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={<Button variant='outline' size='icon' />}
+              aria-label={t('More actions')}
             >
-              <ListChecks className='mr-2 h-4 w-4' />
-              {t('Batch Operations')}
-            </DropdownMenuCheckboxItem>
+              <MoreHorizontal className='size-4' aria-hidden />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align='end' className='w-56'>
+              {/* Mobile-only: toggle switches */}
+              <DropdownMenuCheckboxItem
+                className='sm:hidden'
+                checked={batchMode}
+                onCheckedChange={handleBatchModeToggle}
+              >
+                <ListChecks className='mr-2 h-4 w-4' />
+                {t('Batch Operations')}
+              </DropdownMenuCheckboxItem>
 
-            <DropdownMenuCheckboxItem
-              className='sm:hidden'
-              checked={enableTagMode}
-              onCheckedChange={handleTagModeToggle}
-            >
-              <Tags className='mr-2 h-4 w-4' />
-              {t('Tag Mode')}
-            </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                className='sm:hidden'
+                checked={enableTagMode}
+                onCheckedChange={handleTagModeToggle}
+              >
+                <Tags className='mr-2 h-4 w-4' />
+                {t('Tag Mode')}
+              </DropdownMenuCheckboxItem>
 
-            <DropdownMenuSeparator className='sm:hidden' />
+              {isAdmin && (
+                <>
+                  <DropdownMenuSeparator className='sm:hidden' />
 
-            <DropdownMenuItem
-              onClick={() => {
-                handleTestAllChannels(queryClient)
-              }}
-            >
-              {t('Test All Channels')}
-              <DropdownMenuShortcut>
-                <TestTube className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => {
+                      handleTestAllChannels(queryClient)
+                    }}
+                  >
+                    {t('Test All Channels')}
+                    <DropdownMenuShortcut>
+                      <TestTube className='h-4 w-4' />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
 
-            <DropdownMenuItem
-              onClick={() => {
-                handleUpdateAllBalances(queryClient)
-              }}
-            >
-              {t('Update All Balances')}
-              <DropdownMenuShortcut>
-                <DollarSign className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => {
+                      handleUpdateAllBalances(queryClient)
+                    }}
+                  >
+                    {t('Update All Balances')}
+                    <DropdownMenuShortcut>
+                      <DollarSign className='h-4 w-4' />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
 
-            <DropdownMenuSeparator />
+                  <DropdownMenuSeparator />
 
-            <DropdownMenuItem
-              onClick={() => upstream.detectAllUpdates()}
-              disabled={upstream.detectAllLoading}
-            >
-              {t('Detect All Upstream Updates')}
-              <DropdownMenuShortcut>
-                <RefreshCw className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => upstream.detectAllUpdates()}
+                    disabled={upstream.detectAllLoading}
+                  >
+                    {t('Detect All Upstream Updates')}
+                    <DropdownMenuShortcut>
+                      <RefreshCw className='h-4 w-4' />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
 
-            <DropdownMenuItem
-              onClick={() => upstream.applyAllUpdates()}
-              disabled={upstream.applyAllLoading}
-            >
-              {t('Apply All Upstream Updates')}
-              <DropdownMenuShortcut>
-                <ArrowUpFromLine className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={() => upstream.applyAllUpdates()}
+                    disabled={upstream.applyAllLoading}
+                  >
+                    {t('Apply All Upstream Updates')}
+                    <DropdownMenuShortcut>
+                      <ArrowUpFromLine className='h-4 w-4' />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
 
-            <DropdownMenuSeparator />
+                  <DropdownMenuSeparator />
 
-            <DropdownMenuItem
-              onSelect={(e) => {
-                e.preventDefault()
-                setShowConsistencyDialog(true)
-              }}
-            >
-              {t('Repair Channel Consistency')}
-              <DropdownMenuShortcut>
-                <Settings2 className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={(e) => {
+                      e.preventDefault()
+                      setShowConsistencyDialog(true)
+                    }}
+                  >
+                    {t('Repair Channel Consistency')}
+                    <DropdownMenuShortcut>
+                      <Settings2 className='h-4 w-4' />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
 
-            <DropdownMenuSeparator />
+                  <DropdownMenuSeparator />
 
-            <DropdownMenuItem
-              onSelect={(e) => {
-                e.preventDefault()
-                if (!canEditSensitive) return
-                setShowDeleteDialog(true)
-              }}
-              disabled={!canEditSensitive}
-              className='text-destructive focus:text-destructive'
-            >
-              {t('Delete All Disabled')}
-              <DropdownMenuShortcut>
-                <Trash2 className='h-4 w-4' />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+                  <DropdownMenuItem
+                    onSelect={(e) => {
+                      e.preventDefault()
+                      if (!canEditSensitive) return
+                      setShowDeleteDialog(true)
+                    }}
+                    disabled={!canEditSensitive}
+                    className='text-destructive focus:text-destructive'
+                  >
+                    {t('Delete All Disabled')}
+                    <DropdownMenuShortcut>
+                      <Trash2 className='h-4 w-4' />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
 
       <ConfirmDialog

@@ -226,6 +226,9 @@ func TestDeleteChannelBatchReportsAndAuditsActualDeletedCount(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodDelete, "/api/channel/batch", bytes.NewReader(requestBody))
 	ctx.Request.Header.Set("Content-Type", "application/json")
+	// 渠道管理接口由管理员访问，直接调用控制器时模拟全局管理员上下文。
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
 
 	DeleteChannelBatch(ctx)
 
@@ -486,6 +489,9 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/test", nil)
+	// 全量渠道测试仅允许全局管理员发起。
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
 
 	TestAllChannels(ctx)
 

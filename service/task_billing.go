@@ -116,8 +116,21 @@ func taskIsSubscription(task *model.Task) bool {
 	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
 }
 
-// taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
+// taskAdjustFunding 调整任务的资金来源（钱包、订阅或租户额度池），delta > 0 表示扣费，delta < 0 表示退还。
+// Service account 任务（UserId == 0）没有钱包或订阅，只调整令牌额度；租户来源任务先调整分配给对应租户的额度。
 func taskAdjustFunding(task *model.Task, delta int) error {
+	if task.PrivateData.BillingSource == BillingSourceTenant && task.PrivateData.TenantTargetType != "" && task.PrivateData.TenantTargetId > 0 {
+		if delta > 0 {
+			return model.DecreaseTenantQuota(task.PrivateData.TenantTargetType, task.PrivateData.TenantTargetId, delta)
+		}
+		if delta < 0 {
+			return model.IncreaseTenantQuota(task.PrivateData.TenantTargetType, task.PrivateData.TenantTargetId, -delta)
+		}
+		return nil
+	}
+	if task.UserId <= 0 {
+		return nil
+	}
 	if taskIsSubscription(task) {
 		_, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
 		return err

@@ -377,8 +377,18 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&Organization{},
+		&OrganizationMember{},
+		&Team{},
+		&TeamMember{},
+		&Project{},
+		&ProjectMember{},
+		&TenantQuotaGrant{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := backfillTenantOwnership(); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
@@ -412,10 +422,30 @@ func migrateLOGDB() error {
 	return LOG_DB.AutoMigrate(&Log{})
 }
 
+// backfillTenantOwnership 为历史团队与项目回填拥有者，创建者即拥有者。
+// 仅处理 owner_id 为空的历史记录，重复执行安全。
+func backfillTenantOwnership() error {
+	if err := DB.Model(&Team{}).
+		Where("owner_id = 0 AND created_by > 0").
+		UpdateColumn("owner_id", gorm.Expr("created_by")).Error; err != nil {
+		return err
+	}
+	return DB.Model(&Project{}).
+		Where("owner_id = 0 AND created_by > 0").
+		UpdateColumn("owner_id", gorm.Expr("created_by")).Error
+}
+
 func migrateClickHouseLogDB() error {
 	ttlDays := clickHouseLogTTLDays()
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL(ttlDays)).Error; err != nil {
 		return err
+	}
+	// CREATE TABLE IF NOT EXISTS 不会修改旧版本已创建的表，
+	// 升级时需要显式补充租户列。
+	for _, column := range []string{"organization_id", "team_id", "project_id"} {
+		if err := LOG_DB.Exec("ALTER TABLE logs ADD COLUMN IF NOT EXISTS " + column + " Int32 DEFAULT 0").Error; err != nil {
+			return err
+		}
 	}
 	return syncClickHouseLogTTL(ttlDays)
 }
@@ -461,6 +491,9 @@ CREATE TABLE IF NOT EXISTS logs (
 	is_stream UInt8 DEFAULT 0,
 	channel_id Int32 DEFAULT 0,
 	token_id Int32 DEFAULT 0,
+	organization_id Int32 DEFAULT 0,
+	team_id Int32 DEFAULT 0,
+	project_id Int32 DEFAULT 0,
 	`+"`group`"+` String DEFAULT '',
 	ip String DEFAULT '',
 	request_id String DEFAULT '',
@@ -534,6 +567,8 @@ func ensureSubscriptionPlanTableSQLite() error {
 ` + "`total_amount`" + ` bigint NOT NULL DEFAULT 0,
 ` + "`quota_reset_period`" + ` varchar(16) DEFAULT 'never',
 ` + "`quota_reset_custom_seconds`" + ` bigint DEFAULT 0,
+` + "`owner_scope`" + ` varchar(16) NOT NULL DEFAULT 'public',
+` + "`owner_id`" + ` bigint NOT NULL DEFAULT 0,
 ` + "`created_at`" + ` bigint,
 ` + "`updated_at`" + ` bigint,
 PRIMARY KEY (` + "`id`" + `)
@@ -571,6 +606,8 @@ PRIMARY KEY (` + "`id`" + `)
 		{Name: "total_amount", DDL: "`total_amount` bigint NOT NULL DEFAULT 0"},
 		{Name: "quota_reset_period", DDL: "`quota_reset_period` varchar(16) DEFAULT 'never'"},
 		{Name: "quota_reset_custom_seconds", DDL: "`quota_reset_custom_seconds` bigint DEFAULT 0"},
+		{Name: "owner_scope", DDL: "`owner_scope` varchar(16) NOT NULL DEFAULT 'public'"},
+		{Name: "owner_id", DDL: "`owner_id` bigint NOT NULL DEFAULT 0"},
 		{Name: "created_at", DDL: "`created_at` bigint"},
 		{Name: "updated_at", DDL: "`updated_at` bigint"},
 	}

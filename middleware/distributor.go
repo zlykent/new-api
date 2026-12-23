@@ -51,6 +51,15 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		tenant, _ := common.GetContextKeyType[*model.TenantContext](c, constant.ContextKeyTenantInfo)
+		if tenant != nil {
+			if limitErr := service.CheckTenantRateLimits(tenant, modelRequest.Model); limitErr != nil {
+				abortWithOpenAiMessage(c, http.StatusTooManyRequests, service.FormatTenantRateLimitMessage(i18n.StatedLang(c), limitErr))
+				return
+			}
+		}
+		// 渠道隔离：无租户上下文的请求只能选择公共渠道，租户请求可选公共及所属层级的渠道。
+		service.AppendTenantScopeFilter(c)
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
 			// Select a channel for the user

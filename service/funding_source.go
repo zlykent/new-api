@@ -125,6 +125,69 @@ func (s *SubscriptionFunding) Refund() error {
 	})
 }
 
+// ---------------------------------------------------------------------------
+// TenantQuotaFunding — 租户额度池资金来源实现（组织/团队/项目/成员分配额度）
+// ---------------------------------------------------------------------------
+
+// ErrInsufficientTenantQuota 租户额度池原子预扣失败（余额不足），未发生任何扣减。
+// 租户维度密钥只消耗分配额度，不足时直接拒绝，不回退用户钱包或订阅。
+var ErrInsufficientTenantQuota = errors.New("tenant quota insufficient")
+
+type TenantQuotaFunding struct {
+	targetType string
+	targetId   int
+	consumed   int // 实际预扣的租户额度
+}
+
+func (t *TenantQuotaFunding) Source() string { return BillingSourceTenant }
+
+func (t *TenantQuotaFunding) PreConsume(amount int) error {
+	if amount <= 0 {
+		return nil
+	}
+	reserved, err := model.TryReserveTenantQuota(t.targetType, t.targetId, amount)
+	if err != nil {
+		return err
+	}
+	if !reserved {
+		return ErrInsufficientTenantQuota
+	}
+	// 发送前补扣会再次预扣，累加后退款才能退回全部预扣。
+	t.consumed += amount
+	return nil
+}
+
+func (t *TenantQuotaFunding) Settle(delta int, token *model.SettlementToken) error {
+	return model.SettleTenantQuota(t.targetType, t.targetId, delta, token)
+}
+
+func (t *TenantQuotaFunding) Refund() error {
+	if t.consumed <= 0 {
+		return nil
+	}
+	// IncreaseTenantQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
+	if err := model.IncreaseTenantQuota(t.targetType, t.targetId, t.consumed); err != nil {
+		return err
+	}
+	t.consumed = 0
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// TokenOnlyFunding — 仅令牌额度的资金来源（Service Account Key）
+// ---------------------------------------------------------------------------
+
+// TokenOnlyFunding 用于不属于任何用户的服务账号密钥（token.UserId == 0）。
+// 这类密钥没有用户钱包或订阅，所有扣费只通过令牌额度完成。
+type TokenOnlyFunding struct{}
+
+func (t *TokenOnlyFunding) Source() string       { return BillingSourceTokenOnly }
+func (t *TokenOnlyFunding) PreConsume(int) error { return nil }
+func (t *TokenOnlyFunding) Settle(delta int, token *model.SettlementToken) error {
+	return model.SettleTokenQuota(delta, token)
+}
+func (t *TokenOnlyFunding) Refund() error { return nil }
+
 // refundWithRetry 尝试多次执行退款操作以提高成功率，只能用于基于事务的退款函数！！！！！！
 // try to refund with retries, only for refund functions based on transactions!!!
 func refundWithRetry(fn func() error) error {

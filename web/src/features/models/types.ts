@@ -52,6 +52,10 @@ export interface Model {
   created_time: number
   updated_time: number
   name_rule: number
+  owner_scope?: string
+  owner_id?: number
+  // Custom metadata returned by the model info endpoints
+  model_info?: Record<string, unknown>
   // Runtime fields
   bound_channels?: BoundChannel[]
   enable_groups?: string[]

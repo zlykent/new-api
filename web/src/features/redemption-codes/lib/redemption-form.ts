@@ -19,6 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 import { z } from 'zod'
 
+import {
+  normalizeOwnerId,
+  normalizeResourceScope,
+} from '@/features/tenants/lib/resource-scope'
 import { parseQuotaFromDollars, quotaUnitsToEditableAmount } from '@/lib/format'
 
 import {
@@ -45,6 +49,8 @@ export function getRedemptionFormSchema(t: TFunction) {
       .min(REDEMPTION_VALIDATION.COUNT_MIN, msg.COUNT_INVALID)
       .max(REDEMPTION_VALIDATION.COUNT_MAX, msg.COUNT_INVALID)
       .optional(),
+    owner_scope: z.string(),
+    owner_id: z.number(),
   })
 }
 
@@ -53,6 +59,8 @@ export type RedemptionFormValues = {
   quota_dollars: number
   expired_time: Date | null
   count?: number
+  owner_scope: string
+  owner_id: number
 }
 
 // ============================================================================
@@ -64,6 +72,8 @@ export const REDEMPTION_FORM_DEFAULT_VALUES: RedemptionFormValues = {
   quota_dollars: 10,
   expired_time: null,
   count: 1,
+  owner_scope: 'public',
+  owner_id: 0,
 }
 
 // ============================================================================
@@ -83,6 +93,8 @@ export function transformFormDataToPayload(
       ? Math.floor(data.expired_time.getTime() / 1000)
       : 0,
     count: data.count || 1,
+    owner_scope: normalizeResourceScope(data.owner_scope),
+    owner_id: normalizeOwnerId(data.owner_scope, data.owner_id),
   }
 }
 
@@ -100,5 +112,7 @@ export function transformRedemptionToFormDefaults(
         ? new Date(redemption.expired_time * 1000)
         : null,
     count: 1,
+    owner_scope: normalizeResourceScope(redemption.owner_scope),
+    owner_id: normalizeOwnerId(redemption.owner_scope, redemption.owner_id),
   }
 }

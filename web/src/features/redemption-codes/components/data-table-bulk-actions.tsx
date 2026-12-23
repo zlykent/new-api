@@ -32,6 +32,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
 
@@ -45,9 +47,14 @@ type DataTableBulkActionsProps = {
 
 export function DataTableBulkActions(props: DataTableBulkActionsProps) {
   const { t } = useTranslation()
+  const isAdmin = useIsGlobalAdmin()
   const { triggerRefresh } = useRedemptions()
   const [deleteTargets, setDeleteTargets] = useState<Redemption[] | null>(null)
   const selectedRows = props.table.getFilteredSelectedRowModel().rows
+  // 选中项包含公共兑换码且当前用户非全局管理员时，禁止批量删除。
+  const hasUnmanageableSelection = selectedRows.some((row) =>
+    !canManageResourceScope(row.original.owner_scope, isAdmin)
+  )
 
   const contentToCopy = useMemo(() => {
     const selectedCodes = selectedRows.map((row) => {
@@ -107,7 +114,7 @@ export function DataTableBulkActions(props: DataTableBulkActionsProps) {
                 size='icon'
                 className='size-8'
                 aria-label={t('Delete selected redemption codes')}
-                disabled={deletion.isPending}
+                disabled={deletion.isPending || hasUnmanageableSelection}
                 onClick={() =>
                   setDeleteTargets(selectedRows.map((row) => row.original))
                 }

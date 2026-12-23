@@ -315,6 +315,14 @@ func fetchMetadataCatalog(c *gin.Context, locale string) (metadataSyncSource, ma
 }
 
 func SyncUpstreamPreview(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	// 上游元数据同步只能由全局管理员执行。
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	source, upstream, upstreamVendors, err := fetchMetadataCatalog(c, c.Query("locale"))
 	if err != nil {
 		common.ApiError(c, err)
@@ -325,7 +333,7 @@ func SyncUpstreamPreview(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	missing, err := model.GetMissingModels()
+	missing, err := model.GetMissingModels(membership)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -411,6 +419,14 @@ func SyncUpstreamPreview(c *gin.Context) {
 }
 
 func SyncUpstreamModels(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	// 上游元数据同步只能由全局管理员执行。
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	var request struct {
 		Locale        string                        `json:"locale"`
 		SourceVersion string                        `json:"source_version"`

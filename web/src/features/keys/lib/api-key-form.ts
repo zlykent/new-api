@@ -46,6 +46,11 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       auto_groups: z.array(z.string()),
       cross_group_retry: z.boolean().optional(),
       tokenCount: z.number().min(1).optional(),
+      organization_id: z.number().optional(),
+      team_id: z.number().optional(),
+      project_id: z.number().optional(),
+      is_service_account: z.boolean().optional(),
+      quota_source: z.enum(['personal', 'allocated']),
     })
     .superRefine((data, ctx) => {
       if (data.group === 'auto') {
@@ -79,6 +84,36 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
             message: t('Auto groups must not contain duplicates'),
           })
         }
+      }
+
+      const teamId = data.team_id ?? 0
+      const projectId = data.project_id ?? 0
+      const organizationId = data.organization_id ?? 0
+      if (data.is_service_account && teamId <= 0 && organizationId <= 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['team_id'],
+          message: t('A service account key requires a team or organization'),
+        })
+      }
+      if (projectId > 0 && teamId <= 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['project_id'],
+          message: t('Project requires a team'),
+        })
+      }
+      if (
+        !data.is_service_account &&
+        data.quota_source === 'allocated' &&
+        teamId <= 0 &&
+        organizationId <= 0
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['quota_source'],
+          message: t('Allocated quota requires an organization or team'),
+        })
       }
 
       if (data.unlimited_quota) {
@@ -117,10 +152,16 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   auto_groups: [],
   cross_group_retry: true,
   tokenCount: 1,
+  organization_id: 0,
+  team_id: 0,
+  project_id: 0,
+  is_service_account: false,
+  quota_source: 'personal',
 }
 
 export function getApiKeyFormDefaultValues(
-  defaultUseAutoGroup: boolean
+  defaultUseAutoGroup: boolean,
+  organizationId = 0
 ): ApiKeyFormValues {
   return {
     ...API_KEY_FORM_DEFAULT_VALUES,
@@ -128,6 +169,8 @@ export function getApiKeyFormDefaultValues(
     auto_groups_mode: 'inherit',
     auto_groups: [],
     cross_group_retry: defaultUseAutoGroup,
+    organization_id: organizationId,
+    quota_source: organizationId > 0 ? 'allocated' : 'personal',
   }
 }
 
@@ -141,6 +184,16 @@ export function getApiKeyFormDefaultValues(
 export function transformFormDataToPayload(
   data: ApiKeyFormValues
 ): ApiKeyFormData {
+  // 个人余额密钥不绑定任何组织/团队/项目，只消耗用户自己的充值余额或订阅；
+  // 分配额度密钥绑定组织/团队/项目，只消耗对应范围内分配给个人的额度。
+  const usesPersonalBalance =
+    !data.is_service_account && data.quota_source === 'personal'
+  const teamId = usesPersonalBalance ? 0 : data.team_id || 0
+  const organizationId = usesPersonalBalance ? 0 : data.organization_id || 0
+  const isServiceAccount = !!(
+    data.is_service_account &&
+    (teamId > 0 || organizationId > 0)
+  )
   return {
     name: data.name,
     remain_quota: data.unlimited_quota
@@ -153,13 +206,19 @@ export function transformFormDataToPayload(
     model_limits_enabled: data.model_limits.length > 0,
     model_limits: data.model_limits.join(','),
     allow_ips: data.allow_ips || '',
-    allow_user_quota_query: data.allow_user_quota_query,
+    allow_user_quota_query: isServiceAccount
+      ? false
+      : data.allow_user_quota_query,
     group: data.group || '',
     auto_groups:
       data.group === 'auto' && data.auto_groups_mode === 'custom'
         ? data.auto_groups
         : [],
     cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
+    organization_id: teamId > 0 ? 0 : organizationId,
+    team_id: teamId,
+    project_id: teamId ? data.project_id || 0 : 0,
+    is_service_account: isServiceAccount,
   }
 }
 
@@ -196,5 +255,16 @@ export function transformApiKeyToFormDefaults(
     auto_groups: autoGroups,
     cross_group_retry: !!apiKey.cross_group_retry,
     tokenCount: 1,
+    organization_id: apiKey.organization_id ?? 0,
+    team_id: apiKey.team_id ?? 0,
+    project_id: apiKey.project_id ?? 0,
+    is_service_account: !!apiKey.is_service_account,
+    quota_source:
+      apiKey.is_service_account ||
+      (apiKey.organization_id ?? 0) > 0 ||
+      (apiKey.team_id ?? 0) > 0 ||
+      (apiKey.project_id ?? 0) > 0
+        ? 'allocated'
+        : 'personal',
   }
 }

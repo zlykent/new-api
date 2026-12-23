@@ -16,6 +16,8 @@ import (
 const (
 	BillingSourceWallet       = "wallet"
 	BillingSourceSubscription = "subscription"
+	BillingSourceTenant       = "tenant"
+	BillingSourceTokenOnly    = "token"
 )
 
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
@@ -132,11 +134,11 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			return err
 		}
 
-		// 发送额度通知（订阅计费使用订阅剩余额度）
+		// 发送额度通知（订阅计费使用订阅剩余额度；租户/令牌额度不扣用户钱包，不发送钱包余额提醒）
 		if actualQuota != 0 {
 			if relayInfo.BillingSource == BillingSourceSubscription {
 				checkAndSendSubscriptionQuotaNotify(relayInfo)
-			} else {
+			} else if relayInfo.BillingSource != BillingSourceTokenOnly && relayInfo.BillingSource != BillingSourceTenant {
 				checkAndSendQuotaNotify(relayInfo)
 			}
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -50,6 +51,11 @@ func validUserInfo(username string, role int) bool {
 }
 
 func authHelper(c *gin.Context, minRole int) {
+	authHelperWithAllow(c, minRole, nil)
+}
+
+// authHelperWithAllow 在标准角色校验之外允许满足额外条件的用户通过，用于租户管理员场景。
+func authHelperWithAllow(c *gin.Context, minRole int, allow func(user *model.UserBase) bool) {
 	if _, started := c.Get(accessTokenAuditContextKey); !started {
 		defer finishAccessTokenAudit(c)
 	}
@@ -62,7 +68,7 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 		return
 	}
-	if user.Role < minRole {
+	if user.Role < minRole && (allow == nil || !allow(user)) {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
@@ -144,6 +150,16 @@ func AdminAuth() func(c *gin.Context) {
 func RootAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleRootUser)
+	}
+}
+
+// TenantManagerAuth 允许全局管理员或任意组织管理员、团队/项目拥有者及管理员通过。
+// 资源归属校验由各处理器完成。
+func TenantManagerAuth() func(c *gin.Context) {
+	return func(c *gin.Context) {
+		authHelperWithAllow(c, common.RoleAdminUser, func(user *model.UserBase) bool {
+			return model.IsAnyTenantManager(user.Id)
+		})
 	}
 }
 
@@ -419,6 +435,20 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	}
 }
 
+// RequireTenantPermission 在 Casbin 权限校验之外放行租户管理员，
+// 具体资源归属校验由处理器完成。
+func RequireTenantPermission(permission authz.Permission) func(c *gin.Context) {
+	return func(c *gin.Context) {
+		role := c.GetInt("role")
+		userID := c.GetInt("id")
+		if authz.Can(userID, role, permission) || model.IsAnyTenantManager(userID) {
+			c.Next()
+			return
+		}
+		abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
+	}
+}
+
 func WssAuth(c *gin.Context) {
 
 }
@@ -505,6 +535,15 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			}
 		}
 
+		if token.UserId == 0 {
+			// Service account keys have no backing user account; they stay valid
+			// as long as the token itself exists and is not disabled.
+			c.Set("id", 0)
+			c.Set("token_id", token.Id)
+			c.Set("token_key", token.Key)
+			c.Next()
+			return
+		}
 		userCache, err := model.GetUserCache(token.UserId)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// A self-deleted account keeps its API keys; they must read as invalid.
@@ -536,7 +575,7 @@ func TokenAuth() func(c *gin.Context) {
 		// 先检测是否为ws
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
 		// 检查path包含/v1/messages 或 /v1/models
-		if strings.Contains(c.Request.URL.Path, "/v1/messages") || strings.Contains(c.Request.URL.Path, "/v1/models") {
+		if strings.Contains(c.Request.URL.Path, "/v1/messages") || strings.Contains(c.Request.URL.Path, "/v1/models") || c.Request.URL.Path == "/v1/model/info" {
 			anthropicKey := c.Request.Header.Get("x-api-key")
 			if anthropicKey != "" {
 				c.Request.Header.Set("Authorization", "Bearer "+anthropicKey)
@@ -544,6 +583,7 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		// gemini api 从query中获取key
 		if c.Request.URL.Path == "/v1/models" ||
+			c.Request.URL.Path == "/v1/model/info" ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/models") ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/models") ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
@@ -610,27 +650,40 @@ func TokenAuth() func(c *gin.Context) {
 			logger.LogDebug(c, "Client IP %s passed the token IP restrictions check", clientIp)
 		}
 
-		userCache, err := model.GetUserCache(token.UserId)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// A self-deleted account keeps its API keys; they must read as invalid.
-			abortTokenAuthMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
-			return
-		}
-		if err != nil {
-			common.SysLog(common.LogText("TokenAuth GetUserCache error for user %d: %v", token.UserId, err))
-			abortWithOpenAiMessage(c, http.StatusInternalServerError,
-				common.TranslateMessage(c, i18n.MsgDatabaseError))
-			return
-		}
-		userEnabled := userCache.Status == common.UserStatusEnabled
-		if !userEnabled {
-			abortTokenAuthMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
-			return
+		isServiceAccount := token.UserId == 0
+		userGroup := "default"
+		if isServiceAccount {
+			// Service account keys are not backed by a user account. They act
+			// inside their team/project with the default group unless the key
+			// pins a token group below.
+			common.SetContextKey(c, constant.ContextKeyUserGroup, userGroup)
+			common.SetContextKey(c, constant.ContextKeyUserQuota, 0)
+			common.SetContextKey(c, constant.ContextKeyUserEmail, "")
+			common.SetContextKey(c, constant.ContextKeyUserName, "service-account")
+			common.SetContextKey(c, constant.ContextKeyUserSetting, relaydto.UserSetting{})
+		} else {
+			userCache, cacheErr := model.GetUserCache(token.UserId)
+			if errors.Is(cacheErr, gorm.ErrRecordNotFound) {
+				// A self-deleted account keeps its API keys; they must read as invalid.
+				abortTokenAuthMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
+				return
+			}
+			if cacheErr != nil {
+				common.SysLog(common.LogText("TokenAuth GetUserCache error for user %d: %v", token.UserId, cacheErr))
+				abortWithOpenAiMessage(c, http.StatusInternalServerError,
+					common.TranslateMessage(c, i18n.MsgDatabaseError))
+				return
+			}
+			userEnabled := userCache.Status == common.UserStatusEnabled
+			if !userEnabled {
+				abortTokenAuthMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
+				return
+			}
+
+			userCache.WriteContext(c)
+			userGroup = userCache.Group
 		}
 
-		userCache.WriteContext(c)
-
-		userGroup := userCache.Group
 		tokenGroup := token.Group
 		if tokenGroup != "" {
 			// check common.UserUsableGroups[userGroup]
@@ -652,6 +705,26 @@ func TokenAuth() func(c *gin.Context) {
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
 			return
+		}
+
+		// Tenant attachment: validate organization/team/project access,
+		// budgets and derive the effective model whitelist.
+		tenant, accessErr := service.LoadTenantContextForRequest(token)
+		if accessErr != nil {
+			abortTokenAuthMessage(c, accessErr.StatusCode, i18n.T(c, accessErr.MessageKey, accessErr.Params))
+			return
+		}
+		if tenant != nil {
+			common.SetContextKey(c, constant.ContextKeyTenantInfo, tenant)
+			common.SetContextKey(c, constant.ContextKeyTenantServiceAccount, tenant.IsServiceAccount)
+			common.SetContextKey(c, constant.ContextKeyTenantOrganizationId, tenant.OrganizationIdOf())
+			common.SetContextKey(c, constant.ContextKeyTenantTeamId, tenant.TeamIdOf())
+			common.SetContextKey(c, constant.ContextKeyTenantProjectId, tenant.ProjectIdOf())
+			enabled, limits := service.EffectiveModelLimits(token, tenant)
+			if enabled {
+				c.Set("token_model_limit_enabled", true)
+				c.Set("token_model_limit", limits)
+			}
 		}
 		c.Next()
 	}

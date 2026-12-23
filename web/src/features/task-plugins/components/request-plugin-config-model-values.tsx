@@ -80,7 +80,7 @@ export function RequestPluginConfigModelValues(
         return {
           value: model,
           label: model,
-          icon: provider ? getLobeIcon(provider.icon, 16) : undefined,
+          icon: provider?.icon ? getLobeIcon(provider.icon, 16) : undefined,
         }
       }),
     [props.models]

@@ -67,7 +67,7 @@ export function PluginScopeSummary(props: {
             const provider = resolveModelProvider(model)
             return (
               <span key={model} className='inline-flex items-center gap-1.5'>
-                {provider && (
+                {provider?.icon && (
                   <span aria-hidden='true' className='inline-flex'>
                     {getLobeIcon(provider.icon, 16)}
                   </span>

@@ -73,6 +73,18 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View Passkey, two-factor, and sign-in binding status."),
 		accessTokenEdit("Includes changes that require security verification, such as password, two-factor settings, and account deletion."),
 	}},
+	{Resource: "organization", LabelKey: "Organizations", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
+		accessTokenView("View organizations you belong to and their members."),
+		accessTokenEdit("Create, edit, and delete organizations and manage their members."),
+	}},
+	{Resource: "team", LabelKey: "Teams", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
+		accessTokenView("View teams you belong to, their members, and their API keys."),
+		accessTokenEdit("Create, edit, and delete teams and manage their members."),
+	}},
+	{Resource: "project", LabelKey: "Projects", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
+		accessTokenView("View projects in teams you belong to."),
+		accessTokenEdit("Create, edit, and delete projects."),
+	}},
 	{Resource: "user", LabelKey: "Users", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View users, their sign-in bindings, and permission settings."),
 		accessTokenEdit("Create, edit, disable, and delete users, and reset their security settings."),

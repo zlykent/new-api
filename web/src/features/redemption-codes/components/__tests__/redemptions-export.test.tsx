@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   fireEvent,
   render,
@@ -28,6 +29,8 @@ import { useState } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
@@ -71,6 +74,8 @@ function readDownload(download: Download): Promise<string> {
   })
 }
 
+const clients: QueryClient[] = []
+
 function CreateDrawer() {
   const [open, setOpen] = useState(true)
   return (
@@ -80,11 +85,32 @@ function CreateDrawer() {
   )
 }
 
+// 新建兑换码抽屉会读取当前用户的归属范围，测试中按全局管理员渲染。
+function renderCreateDrawer() {
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'admin',
+    role: ROLE.ADMIN,
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  return render(
+    <QueryClientProvider client={client}>
+      <CreateDrawer />
+    </QueryClientProvider>
+  )
+}
+
 afterEach(() => {
   vi.unstubAllGlobals()
   useSystemConfigStore
     .getState()
     .setConfig({ currency: { ...DEFAULT_CURRENCY_CONFIG } })
+  useAuthStore.getState().auth.reset()
+  for (const client of clients) client.clear()
+  clients.length = 0
   localStorage.clear()
 })
 
@@ -191,7 +217,7 @@ test('successful batch creation opens export with returned codes and the configu
   vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: ['createdA', 'createdB'] },
   })
-  render(<CreateDrawer />)
+  renderCreateDrawer()
   const createDialog = screen.getByRole('dialog', {
     name: 'Create Redemption Code',
   })
@@ -241,7 +267,7 @@ test('failed creation does not open a success export dialog', async () => {
   vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: false, message: 'Creation failed' },
   })
-  render(<CreateDrawer />)
+  renderCreateDrawer()
   fireEvent.change(screen.getByLabelText('Name'), {
     target: { value: 'batch' },
   })

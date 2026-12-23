@@ -22,6 +22,20 @@ const (
 	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
 	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
 
+	/* tenant related keys */
+	// ContextKeyTenantInfo holds the *model.TenantContext attached to a token
+	// through its team/project. It is read by rate limiting, logging and billing.
+	ContextKeyTenantInfo ContextKey = "tenant_info"
+	// The tenant attribution is also exposed as plain values so relay/common can
+	// fill RelayInfo without importing model.
+	ContextKeyTenantServiceAccount ContextKey = "tenant_service_account"
+	ContextKeyTenantOrganizationId ContextKey = "tenant_organization_id"
+	ContextKeyTenantTeamId         ContextKey = "tenant_team_id"
+	ContextKeyTenantProjectId      ContextKey = "tenant_project_id"
+	// ContextKeyTenantScopeMembership 缓存当前请求用户加载的 *model.TenantScopeMembership，
+	// 供管理接口的租户资源归属校验复用。
+	ContextKeyTenantScopeMembership ContextKey = "tenant_scope_membership"
+
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
 	ContextKeyChannelName              ContextKey = "channel_name"

@@ -19,6 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { z } from 'zod'
 
 import {
+  normalizeOwnerId,
+  normalizeResourceScope,
+} from '@/features/tenants/lib/resource-scope'
+
+import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
@@ -256,6 +261,8 @@ export const channelFormSchema = z
       .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
     advanced_custom: z.string().optional(),
     other: z.string().optional(),
+    owner_scope: z.string(),
+    owner_id: z.number(),
     // Multi-key options (not sent to backend directly)
     multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
     multi_key_type: z.enum(['random', 'polling']).optional(),
@@ -471,6 +478,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   header_override: '',
   settings: '{}',
   other: '',
+  owner_scope: 'public',
+  owner_id: 0,
   multi_key_mode: 'single',
   multi_key_type: 'random',
   batch_add_set_key_prefix_2_name: false,
@@ -670,6 +679,8 @@ export function transformChannelToFormDefaults(
     header_override: channel.header_override || '',
     settings: channel.settings || '{}',
     other: channel.other || '',
+    owner_scope: normalizeResourceScope(channel.owner_scope),
+    owner_id: normalizeOwnerId(channel.owner_scope, channel.owner_id),
     multi_key_mode: 'single',
     multi_key_type: channel.channel_info.multi_key_mode || 'random',
     batch_add_set_key_prefix_2_name: false,
@@ -971,6 +982,8 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
     other: formData.other || '',
+    owner_scope: normalizeResourceScope(formData.owner_scope),
+    owner_id: normalizeOwnerId(formData.owner_scope, formData.owner_id),
   }
 
   // Clean up empty strings to null for optional fields
@@ -1018,6 +1031,8 @@ export function transformFormDataToUpdatePayload(
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
     other: formData.other || '',
+    owner_scope: normalizeResourceScope(formData.owner_scope),
+    owner_id: normalizeOwnerId(formData.owner_scope, formData.owner_id),
   }
 
   // Only include key if it was changed (not empty)

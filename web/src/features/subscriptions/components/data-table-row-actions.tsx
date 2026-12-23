@@ -26,6 +26,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 
 import type { PlanRecord } from '../types'
 import { useSubscriptions } from './subscriptions-provider'
@@ -36,8 +38,13 @@ interface DataTableRowActionsProps {
 
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
+  const isAdmin = useIsGlobalAdmin()
   const { setOpen, setCurrentRow, complianceConfirmed } = useSubscriptions()
   const isEnabled = row.original.plan.enabled
+  const canManage = canManageResourceScope(
+    row.original.plan.owner_scope,
+    isAdmin
+  )
   const toggleLabel = isEnabled ? t('Disable') : t('Enable')
 
   const handleEdit = () => {
@@ -63,7 +70,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             <Button
               variant='ghost'
               size='icon-sm'
-              disabled={!complianceConfirmed}
+              disabled={!complianceConfirmed || !canManage}
               onClick={handleEdit}
               aria-label={t('Edit')}
             />
@@ -80,7 +87,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             <Button
               variant='ghost'
               size='icon-sm'
-              disabled={!complianceConfirmed}
+              disabled={!complianceConfirmed || !canManage}
               onClick={handleResetSubscriptions}
               aria-label={t('Reset subscription quota')}
             />
@@ -97,7 +104,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             <Button
               variant='ghost'
               size='icon-sm'
-              disabled={!complianceConfirmed}
+              disabled={!complianceConfirmed || !canManage}
               onClick={handleToggleStatus}
               aria-label={toggleLabel}
               className={

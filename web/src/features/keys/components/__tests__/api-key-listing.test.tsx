@@ -303,16 +303,35 @@ function KeysPage() {
   )
 }
 
+interface TenantItems {
+  organizations?: unknown[]
+  teams?: unknown[]
+  projects?: unknown[]
+}
+
 async function renderKeysPage(
   status = 1,
   overrides: Partial<ApiKey> = {},
-  systemStatus: Record<string, unknown> = {}
+  systemStatus: Record<string, unknown> = {},
+  tenantItems: TenantItems = {}
 ) {
   let currentKey = { ...key, status, ...overrides }
   vi.mocked(api.get).mockImplementation(async (url) => {
     if (url.startsWith('/api/token/')) {
       return {
         data: { success: true, data: { items: [currentKey], total: 1 } },
+      }
+    }
+    for (const [prefix, items] of [
+      ['/api/organization/', tenantItems.organizations],
+      ['/api/team/', tenantItems.teams],
+      ['/api/project/', tenantItems.projects],
+    ] as const) {
+      if (url.startsWith(prefix)) {
+        const list = items ?? []
+        return {
+          data: { success: true, data: { items: list, total: list.length } },
+        }
       }
     }
     return { data: { success: true, data: { default: { ratio: 1 } } } }
@@ -352,6 +371,60 @@ async function renderKeysPage(
   await screen.findByText(currentKey.name)
   return { post, put }
 }
+
+it.each([
+  [true, 'Service Account'],
+  [false, null],
+])(
+  'shows the organization name and service account badge=%s for organization-level keys',
+  async (isServiceAccount, badge) => {
+    await renderKeysPage(
+      1,
+      {
+        name: 'organization-key',
+        organization_id: 12,
+        team_id: 0,
+        project_id: 0,
+        is_service_account: isServiceAccount,
+      },
+      {},
+      {
+        organizations: [{ id: 12, name: 'acme', display_name: 'Acme Corp' }],
+      }
+    )
+    const row = screen.getByText('organization-key').closest('tr')
+    expect(row).not.toBeNull()
+    const cell = within(row as HTMLElement)
+    expect(await cell.findByText('Acme Corp')).toBeInTheDocument()
+    if (badge) {
+      expect(cell.getByText(badge)).toBeInTheDocument()
+    } else {
+      expect(cell.queryByText('Service Account')).not.toBeInTheDocument()
+    }
+  }
+)
+
+it('shows personal ownership for keys that are not linked to a tenant', async () => {
+  await renderKeysPage(1, {
+    name: 'personal-key',
+    organization_id: 0,
+    team_id: 0,
+    project_id: 0,
+    is_service_account: false,
+  })
+  const row = screen.getByText('personal-key').closest('tr')
+  expect(row).not.toBeNull()
+  const headers = screen
+    .getAllByRole('columnheader')
+    .map((header) => header.textContent)
+  const ownershipIndex = headers.indexOf('Ownership')
+  expect(ownershipIndex).toBeGreaterThanOrEqual(0)
+  const ownershipCell = within(row as HTMLElement).getAllByRole('cell')[
+    ownershipIndex
+  ]
+  expect(ownershipCell).toHaveTextContent('Personal')
+  expect(ownershipCell).not.toHaveTextContent('-')
+})
 
 it('combines creation and last use while keeping expiry, models and IP restrictions separate', async () => {
   await renderKeysPage()

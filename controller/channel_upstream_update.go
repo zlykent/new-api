@@ -61,6 +61,8 @@ var channelUpstreamModelUpdateSelectFields = []string{
 	"tag",
 	"channel_info",
 	"header_override",
+	"owner_scope",
+	"owner_id",
 }
 
 var channelUpstreamModelUpdateNotifyState = struct {
@@ -974,6 +976,13 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !checkResourceScopeManage(c, membership, channel.OwnerScope, channel.OwnerId) {
+		return
+	}
 	beforeSettings := channel.GetOtherSettings()
 	ignoredModels := intersectModelNames(req.IgnoreModels, beforeSettings.UpstreamModelUpdateLastDetectedModels)
 
@@ -1032,6 +1041,13 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 	channel, err := model.GetChannelById(req.ID, true)
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !checkResourceScopeManage(c, membership, channel.OwnerScope, channel.OwnerId) {
 		return
 	}
 
@@ -1129,6 +1145,10 @@ func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, er
 }
 
 func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	results := make([]applyAllChannelUpstreamModelUpdatesResult, 0)
 	failed := make([]int, 0)
 	refreshNeeded := false
@@ -1149,6 +1169,10 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 
 		for _, channel := range channels {
 			if channel == nil {
+				continue
+			}
+			// 仅处理当前用户可管理范围内的渠道，避免修改其他租户的渠道。
+			if !membership.CanManage(channel.OwnerScope, channel.OwnerId) {
 				continue
 			}
 
@@ -1219,6 +1243,13 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 // manual run is rejected so the caller does not mistake a scheduled run for this
 // manual one.
 func DetectAllChannelUpstreamModelUpdates(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeModelUpdate, modelUpdateTaskPayload{Manual: true})
 	if err != nil {
 		common.ApiError(c, err)

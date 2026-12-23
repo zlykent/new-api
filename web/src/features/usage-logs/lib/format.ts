@@ -566,6 +566,13 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'subscription.bind': 'Bound a subscription',
   'subscription.user_quota_reset':
     'Administrator reset the quota of subscription plan {{plan_title}} (ID: {{plan_id}})',
+  // Tenant quota
+  'tenant.quota_topup':
+    'Topped up {{target_type}} {{target_id}} quota by {{amount}}',
+  'tenant.quota_allocate':
+    'Allocated {{amount}} quota from {{source_type}} {{source_id}} to {{target_type}} {{target_id}}',
+  'tenant.quota_reclaim':
+    'Reclaimed {{amount}} quota from {{target_type}} {{target_id}} back to {{source_type}} {{source_id}}',
   // Logs
   'log.clear': 'Cleared historical logs',
   'log.cleanup_start': 'Log cleanup task started.',

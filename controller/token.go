@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 type tokenAutoGroupsInput struct {
@@ -37,11 +39,17 @@ type tokenRequest struct {
 	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
+	// 指针区分“未传”和显式 0：遮蔽内嵌 model.Token 的同名字段。
+	TeamId           *int `json:"team_id"`
+	ProjectId        *int `json:"project_id"`
+	OrganizationId   *int `json:"organization_id"`
+	IsServiceAccount bool `json:"is_service_account"`
 }
 
 type tokenResponse struct {
 	*model.Token
-	AutoGroups []string `json:"auto_groups"`
+	AutoGroups       []string `json:"auto_groups"`
+	IsServiceAccount bool     `json:"is_service_account"`
 }
 
 func maxTokenQuota() int {
@@ -68,7 +76,7 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	if len(autoGroups) == 0 {
 		autoGroups = nil
 	}
-	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
+	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups, IsServiceAccount: maskedToken.UserId == 0}
 }
 
 func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
@@ -77,6 +85,79 @@ func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 		maskedTokens = append(maskedTokens, buildMaskedTokenResponse(token))
 	}
 	return maskedTokens
+}
+
+// getManageableToken loads a token the user owns, or a service account token
+// the user administers. teamManaged reports whether the token belongs to a
+// team or organization scope the user manages rather than to the user
+// directly. Personal tokens are only manageable by their owner.
+func getManageableToken(c *gin.Context, tokenId, userId int) (*model.Token, bool, error) {
+	token, err := model.GetTokenByIds(tokenId, userId)
+	if err == nil {
+		return token, false, nil
+	}
+	if tokenId <= 0 || userId <= 0 {
+		return nil, false, err
+	}
+	existing, lookupErr := model.GetTokenById(tokenId)
+	if lookupErr != nil || existing.UserId != 0 {
+		return nil, false, err
+	}
+	if !canManageServiceAccountToken(existing, userId) {
+		return nil, false, err
+	}
+	return existing, true, nil
+}
+
+// canManageServiceAccountToken reports whether the user administers the scope
+// that owns a service account token.
+func canManageServiceAccountToken(token *model.Token, userId int) bool {
+	if token.TeamId > 0 {
+		team, err := model.GetTeamById(token.TeamId)
+		if err != nil {
+			return false
+		}
+		return resolveTeamAccess(team, userId) >= teamAccessTeamAdmin
+	}
+	if token.OrganizationId > 0 {
+		return isOrganizationAdmin(token.OrganizationId, userId)
+	}
+	return false
+}
+
+// tokenEnableBlockedReason returns the user-facing error when a token cannot be
+// enabled because it is expired or exhausted.
+func tokenEnableBlockedReason(token *model.Token) error {
+	if token.Status == common.TokenStatusExpired && token.ExpiredTime <= common.GetTimestamp() && token.ExpiredTime != -1 {
+		return common.NewMessage("Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
+	}
+	if token.Status == common.TokenStatusExhausted && token.RemainQuota <= 0 && !token.UnlimitedQuota {
+		return common.NewMessage("Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
+	}
+	return nil
+}
+
+func validateTokenProject(teamId, projectId int) error {
+	if teamId < 0 || projectId < 0 {
+		return common.NewMessage("Invalid parameters")
+	}
+	if projectId == 0 {
+		return nil
+	}
+	if teamId <= 0 {
+		return common.NewMessage("Project requires a team")
+	}
+	project, err := model.GetProjectById(projectId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return common.NewMessage("Project not found")
+		}
+		return err
+	}
+	if project.TeamId != teamId {
+		return common.NewMessage("Project not found")
+	}
+	return nil
 }
 
 func getTokenRequestUserGroup(c *gin.Context) (string, error) {
@@ -131,13 +212,21 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 
 func GetAllTokens(c *gin.Context) {
 	userId := c.GetInt("id")
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, err := model.GetVisibleTokens(userId, membership, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	total, _ := model.CountUserTokens(userId)
+	total, err := model.CountVisibleTokens(userId, membership)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	common.ApiSuccess(c, pageInfo)
@@ -145,12 +234,16 @@ func GetAllTokens(c *gin.Context) {
 
 func SearchTokens(c *gin.Context) {
 	userId := c.GetInt("id")
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	keyword := c.Query("keyword")
 	token := c.Query("token")
 
 	pageInfo := common.GetPageQuery(c)
 
-	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, total, err := model.SearchVisibleTokens(userId, keyword, token, membership, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -162,12 +255,12 @@ func SearchTokens(c *gin.Context) {
 
 func GetToken(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
-	userId := c.GetInt("id")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	token, err := model.GetTokenByIds(id, userId)
+	userId := c.GetInt("id")
+	token, _, err := getManageableToken(c, id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -194,7 +287,7 @@ func GetTokenKey(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	token, err := model.GetTokenByIds(id, userId)
+	token, _, err := getManageableToken(c, id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -272,7 +365,7 @@ func GetTokenUsage(c *gin.Context) {
 		"expires_at":           expiredAt,
 	}
 	// 用户额度只在令牌允许时返回；IP 白名单已由 TokenAuthReadOnly 检查。
-	if token.AllowUserQuotaQuery {
+	if token.AllowUserQuotaQuery && token.UserId > 0 {
 		userQuota, err := model.GetUserQuota(token.UserId, false)
 		var userUsedQuota int
 		if err == nil {
@@ -303,6 +396,7 @@ func AddToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	userId := c.GetInt("id")
 	token := request.Token
 	if len(token.Name) > 50 {
 		common.ApiErrorT(c, "Token name is too long")
@@ -322,16 +416,102 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
-	// 检查用户令牌数量是否已达上限
-	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(c.GetInt("id"))
-	if err != nil {
-		common.ApiError(c, err)
+	teamId, projectId, organizationId := 0, 0, 0
+	if request.TeamId != nil {
+		teamId = *request.TeamId
+	}
+	if request.ProjectId != nil {
+		projectId = *request.ProjectId
+	}
+	if request.OrganizationId != nil {
+		organizationId = *request.OrganizationId
+	}
+	if teamId < 0 || projectId < 0 || organizationId < 0 {
+		common.ApiError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if int(count) >= maxTokens {
-		common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
+	if request.IsServiceAccount && teamId <= 0 && organizationId <= 0 {
+		common.ApiError(c, common.NewMessage("A service account key requires a team or organization"))
 		return
+	}
+	if projectId > 0 && teamId <= 0 {
+		common.ApiError(c, common.NewMessage("Project requires a team"))
+		return
+	}
+	if teamId > 0 {
+		team, teamErr := model.GetTeamById(teamId)
+		if errors.Is(teamErr, gorm.ErrRecordNotFound) {
+			common.ApiError(c, common.NewMessage("Team not found"))
+			return
+		}
+		if teamErr != nil {
+			common.ApiError(c, teamErr)
+			return
+		}
+		access := resolveTeamAccess(team, userId)
+		if access == teamAccessNone {
+			common.ApiError(c, common.NewMessage("Team not found"))
+			return
+		}
+		if request.IsServiceAccount && access < teamAccessTeamAdmin {
+			common.ApiError(c, common.NewMessage("Only team admins can create service account keys"))
+			return
+		}
+		if !request.IsServiceAccount {
+			if _, memberErr := model.GetTeamMember(team.Id, userId); memberErr != nil {
+				if errors.Is(memberErr, gorm.ErrRecordNotFound) {
+					common.ApiError(c, common.NewMessage("You are not a member of this team"))
+					return
+				}
+				common.ApiError(c, memberErr)
+				return
+			}
+		}
+		if organizationId > 0 && organizationId != team.OrganizationId {
+			common.ApiError(c, common.NewMessage("Organization not found"))
+			return
+		}
+		if err := validateTokenProject(teamId, projectId); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		// Team tokens derive their organization from the team at runtime.
+		organizationId = 0
+	} else if organizationId > 0 {
+		if _, orgErr := model.GetOrganizationById(organizationId); orgErr != nil {
+			if errors.Is(orgErr, gorm.ErrRecordNotFound) {
+				common.ApiError(c, common.NewMessage("Organization not found"))
+				return
+			}
+			common.ApiError(c, orgErr)
+			return
+		}
+		if request.IsServiceAccount {
+			if !isOrganizationAdmin(organizationId, userId) {
+				common.ApiError(c, common.NewMessage("Only organization admins can create service account keys"))
+				return
+			}
+		} else if _, memberErr := model.GetOrganizationMember(organizationId, userId); memberErr != nil {
+			if errors.Is(memberErr, gorm.ErrRecordNotFound) {
+				common.ApiError(c, common.NewMessage("You are not a member of this organization"))
+				return
+			}
+			common.ApiError(c, memberErr)
+			return
+		}
+	}
+	// 检查用户令牌数量是否已达上限；服务账号令牌使用团队配额而不是个人配额。
+	if !request.IsServiceAccount {
+		maxTokens := operation_setting.GetMaxUserTokens()
+		count, err := model.CountUserTokens(userId)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if int(count) >= maxTokens {
+			common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
+			return
+		}
 	}
 	if token.Group == "auto" {
 		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
@@ -347,8 +527,12 @@ func AddToken(c *gin.Context) {
 		common.SysLog(common.LogText("failed to generate token key: %s", err.Error()))
 		return
 	}
+	ownerId := userId
+	if request.IsServiceAccount {
+		ownerId = 0
+	}
 	cleanToken := model.Token{
-		UserId:             c.GetInt("id"),
+		UserId:             ownerId,
 		Name:               token.Name,
 		Key:                key,
 		CreatedTime:        common.GetTimestamp(),
@@ -362,8 +546,11 @@ func AddToken(c *gin.Context) {
 		Group:              token.Group,
 		CrossGroupRetry:    token.CrossGroupRetry,
 		AutoGroups:         token.AutoGroups,
+		TeamId:             teamId,
+		ProjectId:          projectId,
+		OrganizationId:     organizationId,
 	}
-	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
+	cleanToken.AllowUserQuotaQuery = !request.IsServiceAccount && (request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery)
 	err = cleanToken.Insert()
 	if err != nil {
 		common.ApiError(c, err)
@@ -380,7 +567,7 @@ func AddToken(c *gin.Context) {
 func DeleteToken(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
 	userId := c.GetInt("id")
-	token, err := model.GetTokenByIds(id, userId)
+	token, _, err := getManageableToken(c, id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -428,24 +615,79 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
-	cleanToken, err := model.GetTokenByIds(token.Id, userId)
+	cleanToken, teamManaged, err := getManageableToken(c, token.Id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	params["name"] = cleanToken.Name
-	previous := *cleanToken
-	if token.Status == common.TokenStatusEnabled {
-		if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
-			common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
+	if teamManaged {
+		// 团队/组织管理员可以启停服务账号令牌，并调整其所属项目；其余字段仍归令牌创建者。
+		if statusOnly != "" {
+			if token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusDisabled {
+				common.ApiErrorT(c, "Invalid token status")
+				return
+			}
+			if token.Status == common.TokenStatusEnabled {
+				if err := tokenEnableBlockedReason(cleanToken); err != nil {
+					common.ApiError(c, err)
+					return
+				}
+			}
+			previousStatus := cleanToken.Status
+			cleanToken.Status = token.Status
+			if err := cleanToken.Update(); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			params["from"], params["to"] = previousStatus, cleanToken.Status
+			common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"message": "",
+				"data":    buildMaskedTokenResponse(cleanToken),
+			})
 			return
 		}
-		if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
-			common.ApiErrorT(c, "Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
+		if request.ProjectId == nil || *request.ProjectId == cleanToken.ProjectId {
+			common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"message": "",
+				"data":    buildMaskedTokenResponse(cleanToken),
+			})
+			return
+		}
+		if err := validateTokenProject(cleanToken.TeamId, *request.ProjectId); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		cleanToken.ProjectId = *request.ProjectId
+		if err := cleanToken.Update(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		params["changed_fields"] = []string{"project_id"}
+		common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data":    buildMaskedTokenResponse(cleanToken),
+		})
+		return
+	}
+	previous := *cleanToken
+	if token.Status == common.TokenStatusEnabled {
+		if err := tokenEnableBlockedReason(cleanToken); err != nil {
+			common.ApiError(c, err)
 			return
 		}
 	}
 	if statusOnly != "" {
+		if token.Status != common.TokenStatusEnabled && token.Status != common.TokenStatusDisabled {
+			common.ApiErrorT(c, "Invalid token status")
+			return
+		}
 		cleanToken.Status = token.Status
 	} else {
 		// If you add more fields, please also update token.Update()
@@ -468,6 +710,21 @@ func UpdateToken(c *gin.Context) {
 			if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
 				return
 			}
+		}
+		if request.TeamId != nil && *request.TeamId != 0 && *request.TeamId != cleanToken.TeamId {
+			common.ApiError(c, common.NewMessage("Team cannot be changed after the token is created"))
+			return
+		}
+		if request.OrganizationId != nil && *request.OrganizationId != 0 && *request.OrganizationId != cleanToken.OrganizationId {
+			common.ApiError(c, common.NewMessage("Organization cannot be changed after the token is created"))
+			return
+		}
+		if request.ProjectId != nil && *request.ProjectId != cleanToken.ProjectId {
+			if err := validateTokenProject(cleanToken.TeamId, *request.ProjectId); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			cleanToken.ProjectId = *request.ProjectId
 		}
 	}
 	err = cleanToken.Update()
@@ -496,6 +753,7 @@ func UpdateToken(c *gin.Context) {
 			{"group", previous.Group != cleanToken.Group},
 			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
 			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},
+			{"project_id", previous.ProjectId != cleanToken.ProjectId},
 		} {
 			if field.changed {
 				changedFields = append(changedFields, field.name)
@@ -527,7 +785,11 @@ func DeleteTokenBatch(c *gin.Context) {
 		return
 	}
 	userId := c.GetInt("id")
-	count, err := model.BatchDeleteTokens(tokenBatch.Ids, userId)
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	count, err := model.BatchDeleteTokens(tokenBatch.Ids, userId, membership)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -557,7 +819,11 @@ func GetTokenKeysBatch(c *gin.Context) {
 		return
 	}
 	userId := c.GetInt("id")
-	tokens, err := model.GetTokenKeysByIds(tokenBatch.Ids, userId)
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	tokens, err := model.GetTokenKeysByIds(tokenBatch.Ids, userId, membership)
 	if err != nil {
 		common.ApiError(c, err)
 		return

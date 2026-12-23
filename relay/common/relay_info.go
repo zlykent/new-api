@@ -82,13 +82,19 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
-	TokenId           int
-	TokenKey          string
-	TokenGroup        string
-	UserId            int
-	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
-	UserGroup         string // 用户所在分组
-	TokenUnlimited    bool
+	TokenId        int
+	TokenKey       string
+	TokenGroup     string
+	UserId         int
+	UsingGroup     string // 使用的分组，当auto跨分组重试时，会变动
+	UserGroup      string // 用户所在分组
+	TokenUnlimited bool
+	// Service account keys are not backed by a user account (UserId == 0);
+	// their only funding source is the token quota.
+	IsServiceAccount  bool
+	OrganizationId    int
+	TeamId            int
+	ProjectId         int
 	StartTime         time.Time
 	FirstResponseTime time.Time
 	isFirstResponse   bool
@@ -146,8 +152,12 @@ type RelayInfo struct {
 	// Confirmed response charges count towards the final cumulative bill.
 	RealtimeChargedQuota int
 	// BillingSource indicates whether this request is billed from wallet quota or subscription.
-	// "" or "wallet" => wallet; "subscription" => subscription
+	// "" or "wallet" => wallet; "subscription" => subscription; "tenant" => tenant allocated quota; "token" => token quota only
 	BillingSource string
+	// TenantQuotaTargetType / TenantQuotaTargetId identify the tenant quota account
+	// (organization/team/project or member row) charged when BillingSource == "tenant".
+	TenantQuotaTargetType string
+	TenantQuotaTargetId   int
 	// SubscriptionId is the user_subscriptions.id used when BillingSource == "subscription"
 	SubscriptionId int
 	// SubscriptionPreConsumed is the amount pre-consumed on subscription item (quota units or 1)
@@ -656,6 +666,11 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 		TokenKey:       common.GetContextKeyString(c, constant.ContextKeyTokenKey),
 		TokenUnlimited: common.GetContextKeyBool(c, constant.ContextKeyTokenUnlimited),
 		TokenGroup:     tokenGroup,
+
+		IsServiceAccount: common.GetContextKeyBool(c, constant.ContextKeyTenantServiceAccount),
+		OrganizationId:   common.GetContextKeyInt(c, constant.ContextKeyTenantOrganizationId),
+		TeamId:           common.GetContextKeyInt(c, constant.ContextKeyTenantTeamId),
+		ProjectId:        common.GetContextKeyInt(c, constant.ContextKeyTenantProjectId),
 
 		isFirstResponse: true,
 		RelayMode:       relayconstant.Path2RelayMode(c.Request.URL.Path),

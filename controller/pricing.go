@@ -81,6 +81,14 @@ type modelSquareUsage struct {
 // GetModelSquareUsage lists every model of the model square, whichever group
 // can see it, with its usage for the order preview.
 func GetModelSquareUsage(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	// 模型广场排序仅由全局管理员配置。
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	days := c.DefaultQuery("days", "7")
 	if err := operation_setting.ValidateModelSquareOption("model_square_setting.sort_days", days); err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)

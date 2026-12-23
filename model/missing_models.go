@@ -1,16 +1,29 @@
 package model
 
-// GetMissingModels returns model names that are referenced in the system
-func GetMissingModels() ([]string, error) {
-	// 1. 获取所有已启用模型（去重）
-	models := GetEnabledModels()
+// GetMissingModels 返回指定租户管理范围内渠道已启用但缺少模型元数据的模型名称。
+func GetMissingModels(membership *TenantScopeMembership) ([]string, error) {
+	// 1. 获取管理范围内渠道已启用的模型名（去重）
+	var models []string
+	if membership == nil || membership.All {
+		models = GetEnabledModels()
+	} else {
+		channels := membership.ApplyManagedScope(DB.Model(&Channel{}).Select("id"))
+		if err := DB.Table("abilities").
+			Where("enabled = ? AND channel_id IN (?)", true, channels).
+			Distinct("model").
+			Pluck("model", &models).Error; err != nil {
+			return nil, err
+		}
+	}
 	if len(models) == 0 {
 		return []string{}, nil
 	}
 
-	// 2. 查询已有的元数据模型名
+	// 2. 查询管理范围内已有的模型元数据名称
 	var existing []string
-	if err := DB.Model(&Model{}).Where("model_name IN ?", models).Pluck("model_name", &existing).Error; err != nil {
+	if err := membership.ApplyManagedScope(DB.Model(&Model{})).
+		Where("model_name IN ?", models).
+		Pluck("model_name", &existing).Error; err != nil {
 		return nil, err
 	}
 

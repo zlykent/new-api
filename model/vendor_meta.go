@@ -123,7 +123,7 @@ func SearchVendors(keyword string, offset, limit int, association ...string) ([]
 	if err := db.Offset(offset).Limit(limit).Order("id DESC").Find(&vendors).Error; err != nil {
 		return nil, 0, err
 	}
-	counts, err := GetVendorModelCounts()
+	counts, err := GetVendorModelCounts(nil)
 	if err != nil {
 		return nil, 0, err
 	}

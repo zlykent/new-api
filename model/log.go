@@ -72,6 +72,9 @@ type Log struct {
 	ChannelId         int    `json:"channel" gorm:"index"`
 	ChannelName       string `json:"channel_name" gorm:"->"`
 	TokenId           int    `json:"token_id" gorm:"default:0;index"`
+	OrganizationId    int    `json:"organization_id" gorm:"index;default:0"`
+	TeamId            int    `json:"team_id" gorm:"index;default:0"`
+	ProjectId         int    `json:"project_id" gorm:"index;default:0"`
 	Group             string `json:"group" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
@@ -283,6 +286,17 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 	}
 }
 
+func tenantContextIds(c *gin.Context) (organizationId, teamId, projectId int) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	tenant, _ := common.GetContextKeyType[*TenantContext](c, constant.ContextKeyTenantInfo)
+	if tenant == nil {
+		return 0, 0, 0
+	}
+	return tenant.OrganizationId, tenant.TeamId, tenant.ProjectId
+}
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
@@ -297,6 +311,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 			needRecordIp = true
 		}
 	}
+	organizationId, teamId, projectId := tenantContextIds(c)
 	log := &Log{
 		UserId:           userId,
 		Username:         username,
@@ -310,6 +325,9 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		Quota:            0,
 		ChannelId:        channelId,
 		TokenId:          tokenId,
+		OrganizationId:   organizationId,
+		TeamId:           teamId,
+		ProjectId:        projectId,
 		UseTime:          useTimeSeconds,
 		IsStream:         isStream,
 		Group:            group,
@@ -348,6 +366,11 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
+	tenant, _ := common.GetContextKeyType[*TenantContext](c, constant.ContextKeyTenantInfo)
+	if tenant != nil {
+		// Tenant spend and TPM usage are tracked even when consume logs are disabled.
+		tenant.RecordUsage(int64(params.Quota), int64(params.PromptTokens+params.CompletionTokens), params.ModelName, userId)
+	}
 	if !common.LogConsumeEnabled {
 		return
 	}
@@ -379,6 +402,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		Quota:            params.Quota,
 		ChannelId:        params.ChannelId,
 		TokenId:          params.TokenId,
+		OrganizationId:   tenant.OrganizationIdOf(),
+		TeamId:           tenant.TeamIdOf(),
+		ProjectId:        tenant.ProjectIdOf(),
 		UseTime:          params.UseTimeSeconds,
 		IsStream:         params.IsStream,
 		Group:            params.Group,
@@ -440,26 +466,38 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 	username, _ := GetUsernameById(params.UserId, false)
 	tokenName := ""
+	var tenant *TenantContext
 	if params.TokenId > 0 {
 		if token, err := GetTokenById(params.TokenId); err == nil {
 			tokenName = token.Name
+			tenant = BuildTenantContextForToken(token)
 		}
+	}
+	if params.LogType == LogTypeConsume && tenant != nil {
+		memberUserId := 0
+		if params.UserId > 0 {
+			memberUserId = params.UserId
+		}
+		tenant.RecordUsage(int64(params.Quota), 0, params.ModelName, memberUserId)
 	}
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	log := &Log{
-		UserId:    params.UserId,
-		Username:  username,
-		CreatedAt: createdAt,
-		Type:      params.LogType,
-		Content:   other.setContent(params.Content),
-		TokenName: tokenName,
-		ModelName: params.ModelName,
-		Quota:     params.Quota,
-		ChannelId: params.ChannelId,
-		TokenId:   params.TokenId,
-		Group:     params.Group,
-		Other:     other.JSONString(),
+		UserId:         params.UserId,
+		Username:       username,
+		CreatedAt:      createdAt,
+		Type:           params.LogType,
+		Content:        other.setContent(params.Content),
+		TokenName:      tokenName,
+		ModelName:      params.ModelName,
+		Quota:          params.Quota,
+		ChannelId:      params.ChannelId,
+		TokenId:        params.TokenId,
+		OrganizationId: tenant.OrganizationIdOf(),
+		TeamId:         tenant.TeamIdOf(),
+		ProjectId:      tenant.ProjectIdOf(),
+		Group:          params.Group,
+		Other:          other.JSONString(),
 	}
 	err := createLog(log)
 	if err != nil {
@@ -497,6 +535,9 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+	OrganizationId    int
+	TeamId            int
+	ProjectId         int
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -530,6 +571,15 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	}
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
+	}
+	if f.OrganizationId > 0 {
+		tx = tx.Where("logs.organization_id = ?", f.OrganizationId)
+	}
+	if f.TeamId > 0 {
+		tx = tx.Where("logs.team_id = ?", f.TeamId)
+	}
+	if f.ProjectId > 0 {
+		tx = tx.Where("logs.project_id = ?", f.ProjectId)
 	}
 	return tx, nil
 }
@@ -700,27 +750,46 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	logs, err := applyExplicitLogTextFilter(LOG_DB, "logs.username", username)
+func SumUsedQuota(filter LogFilter) (stat Stat, err error) {
+	logs, err := statLogScope(LOG_DB, filter)
 	if err != nil {
 		return stat, err
 	}
-	return sumUsedQuota(logs, startTimestamp, endTimestamp, modelName, tokenName, channel, group)
+	return sumUsedQuota(logs, filter.StartTimestamp, filter.EndTimestamp)
 }
 
-func SumUserUsedQuota(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error) {
+func SumUserUsedQuota(userId int, filter LogFilter) (Stat, error) {
 	if userId <= 0 {
 		return Stat{}, common.NewMessage("Invalid user ID")
 	}
-	return sumUsedQuota(LOG_DB.Where("logs.user_id = ?", userId), startTimestamp, endTimestamp, modelName, tokenName, channel, group)
+	// 个人统计只按 userId 隔离，不再按请求中的用户名二次筛选。
+	filter.Username = ""
+	logs, err := statLogScope(LOG_DB.Where("logs.user_id = ?", userId), filter)
+	if err != nil {
+		return Stat{}, err
+	}
+	return sumUsedQuota(logs, filter.StartTimestamp, filter.EndTimestamp)
 }
 
-func sumUsedQuota(logs *gorm.DB, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (stat Stat, err error) {
-	filter := LogFilter{Type: LogTypeConsume, ModelName: modelName, TokenName: tokenName, Channel: channel, Group: group}
-	logs, err = filter.apply(logs.Table("logs"))
-	if err != nil {
-		return stat, err
+// statLogScope 构造日志统计的非时间条件（固定统计消费日志），时间范围留给汇总查询单独处理。
+func statLogScope(tx *gorm.DB, filter LogFilter) (*gorm.DB, error) {
+	scope := LogFilter{
+		Type:              LogTypeConsume,
+		ModelName:         filter.ModelName,
+		Username:          filter.Username,
+		TokenName:         filter.TokenName,
+		Channel:           filter.Channel,
+		Group:             filter.Group,
+		RequestId:         filter.RequestId,
+		UpstreamRequestId: filter.UpstreamRequestId,
+		OrganizationId:    filter.OrganizationId,
+		TeamId:            filter.TeamId,
+		ProjectId:         filter.ProjectId,
 	}
+	return scope.apply(tx.Table("logs"))
+}
+
+func sumUsedQuota(logs *gorm.DB, startTimestamp, endTimestamp int64) (stat Stat, err error) {
 	// Quota uses the requested time range. Rates use the same logs over the last minute.
 	logs = logs.Session(&gorm.Session{})
 	quotaQuery := logs.Select("COALESCE(sum(quota), 0) quota")

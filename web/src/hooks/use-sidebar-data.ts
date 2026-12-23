@@ -19,10 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   Box,
+  Building2,
   ClipboardList,
   CreditCard,
   FileText,
   FlaskConical,
+  FolderKanban,
   Key,
   LayoutDashboard,
   ListTodo,
@@ -35,6 +37,7 @@ import {
   Ticket,
   User,
   Users,
+  UsersRound,
   Wallet,
   Workflow,
 } from 'lucide-react'
@@ -109,6 +112,28 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         ],
       },
       {
+        id: 'enterprise',
+        title: t('Access Control'),
+        items: [
+          {
+            title: t('Organizations'),
+            url: '/organizations',
+            icon: Building2,
+            requiresOrganizationManager: true,
+          },
+          {
+            title: t('Teams'),
+            url: '/teams',
+            icon: UsersRound,
+          },
+          {
+            title: t('Projects'),
+            url: '/projects',
+            icon: FolderKanban,
+          },
+        ],
+      },
+      {
         id: 'personal',
         title: t('Personal'),
         items: [
@@ -147,6 +172,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Users'),
             url: '/users',
             icon: Users,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('Redemption Codes'),

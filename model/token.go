@@ -31,9 +31,15 @@ type Token struct {
 	AutoGroups         string         `json:"-" gorm:"type:text"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
-	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
-	CacheExpiresAt      int64  `json:"-" gorm:"-"`
-	CacheMAC            string `json:"-" gorm:"-"`
+	AllowUserQuotaQuery bool `json:"allow_user_quota_query"`
+	// 租户归属：team_id > 0 表示令牌属于某个团队；user_id = 0 且 team_id > 0
+	// 表示团队的服务账号令牌（Service Account Key）。organization_id > 0 且
+	// team_id = 0 表示组织级令牌（Service Account Key 或组织成员 Key）。
+	TeamId         int    `json:"team_id" gorm:"index;default:0"`
+	ProjectId      int    `json:"project_id" gorm:"index;default:0"`
+	OrganizationId int    `json:"organization_id" gorm:"index;default:0"`
+	CacheExpiresAt int64  `json:"-" gorm:"-"`
+	CacheMAC       string `json:"-" gorm:"-"`
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -107,10 +113,29 @@ func (token *Token) GetIpLimits() []string {
 	return ipLimits
 }
 
-func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
+// applyVisibleTokenScope 将令牌查询限定到用户可见的范围：自己的令牌，以及自己可管理的
+// 服务账号令牌（user_id = 0）。全局管理员可管理全部服务账号令牌；其他用户可管理自己
+// 拥有或管理的团队（含项目）及所属组织的服务账号令牌，与 canManageServiceAccountToken 口径一致。
+func applyVisibleTokenScope(query *gorm.DB, userId int, membership *TenantScopeMembership) *gorm.DB {
+	if userId <= 0 {
+		return query.Where("1 = 0")
+	}
+	if membership != nil && membership.All {
+		return query.Where("user_id = ? OR (user_id = 0 AND (team_id > 0 OR organization_id > 0))", userId)
+	}
+	if membership == nil || (len(membership.ManagedTeamIds) == 0 && len(membership.ManagedOrganizationIds) == 0) {
+		return query.Where("user_id = ?", userId)
+	}
+	return query.Where(
+		"user_id = ? OR (user_id = 0 AND ((team_id > 0 AND team_id IN ?) OR (team_id = 0 AND organization_id > 0 AND organization_id IN ?)))",
+		userId, membership.ManagedTeamIds, membership.ManagedOrganizationIds,
+	)
+}
+
+func GetVisibleTokens(userId int, membership *TenantScopeMembership, startIdx int, num int) ([]*Token, error) {
 	var tokens []*Token
-	var err error
-	err = DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	err := applyVisibleTokenScope(DB.Model(&Token{}), userId, membership).
+		Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
 	return tokens, err
 }
 
@@ -160,7 +185,7 @@ func validateLikePattern(input string) error {
 
 const searchHardLimit = 100
 
-func SearchUserTokens(userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+func SearchVisibleTokens(userId int, keyword string, token string, membership *TenantScopeMembership, offset int, limit int) (tokens []*Token, total int64, err error) {
 	// model 层强制截断
 	if limit <= 0 || limit > searchHardLimit {
 		limit = searchHardLimit
@@ -187,7 +212,7 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 		}
 	}
 
-	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	baseQuery := applyVisibleTokenScope(DB.Model(&Token{}), userId, membership)
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
@@ -318,7 +343,7 @@ func (token *Token) Update() (err error) {
 	}
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query").Updates(token).Error
+		"allow_user_quota_query", "project_id", "organization_id").Updates(token).Error
 }
 
 func (token *Token) SelectUpdate() (err error) {
@@ -446,8 +471,15 @@ func CountUserTokens(userId int) (int64, error) {
 	return total, err
 }
 
-// BatchDeleteTokens 删除指定用户的一组令牌，返回成功删除数量
-func BatchDeleteTokens(ids []int, userId int) (int, error) {
+// CountVisibleTokens 返回用户可见令牌总数（含可管理的服务账号令牌），用于分页。
+func CountVisibleTokens(userId int, membership *TenantScopeMembership) (int64, error) {
+	var total int64
+	err := applyVisibleTokenScope(DB.Model(&Token{}), userId, membership).Count(&total).Error
+	return total, err
+}
+
+// BatchDeleteTokens 删除指定用户可见的一组令牌，返回成功删除数量
+func BatchDeleteTokens(ids []int, userId int, membership *TenantScopeMembership) (int, error) {
 	if len(ids) == 0 {
 		return 0, common.NewMessage("Token IDs cannot be empty")
 	}
@@ -455,7 +487,8 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	tx := DB.Begin()
 
 	var tokens []Token
-	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Find(&tokens).Error; err != nil {
+	if err := applyVisibleTokenScope(tx.Model(&Token{}), userId, membership).
+		Where("id IN ?", ids).Find(&tokens).Error; err != nil {
 		tx.Rollback()
 		return 0, err
 	}
@@ -463,7 +496,8 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 		common.SysLog(common.LogText("failed to invalidate token cache before batch delete: %s", err.Error()))
 	}
 
-	if err := tx.Where("user_id = ? AND id IN (?)", userId, ids).Delete(&Token{}).Error; err != nil {
+	if err := applyVisibleTokenScope(tx.Model(&Token{}), userId, membership).
+		Where("id IN ?", ids).Delete(&Token{}).Error; err != nil {
 		tx.Rollback()
 		return 0, err
 	}
@@ -475,10 +509,11 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	return len(tokens), nil
 }
 
-func GetTokenKeysByIds(ids []int, userId int) ([]Token, error) {
+func GetTokenKeysByIds(ids []int, userId int, membership *TenantScopeMembership) ([]Token, error) {
 	var tokens []Token
-	err := DB.Select("id", commonKeyCol).
-		Where("user_id = ? AND id IN (?)", userId, ids).
+	err := applyVisibleTokenScope(DB.Model(&Token{}), userId, membership).
+		Select("id", commonKeyCol).
+		Where("id IN ?", ids).
 		Find(&tokens).Error
 	return tokens, err
 }

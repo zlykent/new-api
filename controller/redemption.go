@@ -14,8 +14,12 @@ import (
 )
 
 func GetAllRedemptions(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	redemptions, total, err := model.GetAllRedemptions(pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	redemptions, total, err := model.GetAllRedemptions(membership, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -27,10 +31,14 @@ func GetAllRedemptions(c *gin.Context) {
 }
 
 func SearchRedemptions(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	keyword := c.Query("keyword")
 	status := c.Query("status")
 	pageInfo := common.GetPageQuery(c)
-	redemptions, total, err := model.SearchRedemptions(keyword, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	redemptions, total, err := model.SearchRedemptions(membership, keyword, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -42,6 +50,10 @@ func SearchRedemptions(c *gin.Context) {
 }
 
 func GetRedemption(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
@@ -50,6 +62,9 @@ func GetRedemption(c *gin.Context) {
 	redemption, err := model.GetRedemptionById(id)
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if !checkResourceScopeView(c, membership, redemption.OwnerScope, redemption.OwnerId) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -96,6 +111,14 @@ func AddRedemption(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	ownerScope, ownerId, resolved := resolveManagedResourceScope(c, membership, redemption.OwnerScope, redemption.OwnerId)
+	if !resolved {
+		return
+	}
 	var keys []string
 	for i := 0; i < redemption.Count; i++ {
 		key := common.GetUUID()
@@ -107,6 +130,8 @@ func AddRedemption(c *gin.Context) {
 			Quota:       redemption.Quota,
 			ExpiredTime: redemption.ExpiredTime,
 		}
+		cleanRedemption.OwnerScope = ownerScope
+		cleanRedemption.OwnerId = ownerId
 		err = cleanRedemption.Insert()
 		if err != nil {
 			common.SysError(common.LogText("failed to insert redemption: %s", err.Error()))
@@ -116,9 +141,11 @@ func AddRedemption(c *gin.Context) {
 		keys = append(keys, key)
 	}
 	recordManageAudit(c, "redemption.create", map[string]any{
-		"name":  redemption.Name,
-		"count": redemption.Count,
-		"quota": logger.FormatQuota(redemption.Quota),
+		"name":        redemption.Name,
+		"count":       redemption.Count,
+		"quota":       logger.FormatQuota(redemption.Quota),
+		"owner_scope": ownerScope,
+		"owner_id":    ownerId,
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -129,8 +156,20 @@ func AddRedemption(c *gin.Context) {
 }
 
 func DeleteRedemption(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	id, _ := strconv.Atoi(c.Param("id"))
-	err := model.DeleteRedemptionById(id)
+	redemption, err := model.GetRedemptionById(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !checkResourceScopeManage(c, membership, redemption.OwnerScope, redemption.OwnerId) {
+		return
+	}
+	err = model.DeleteRedemptionById(id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -143,6 +182,10 @@ func DeleteRedemption(c *gin.Context) {
 }
 
 func UpdateRedemption(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	statusOnly := c.Query("status_only")
 	redemption := model.Redemption{}
 	err := c.ShouldBindJSON(&redemption)
@@ -153,6 +196,9 @@ func UpdateRedemption(c *gin.Context) {
 	cleanRedemption, err := model.GetRedemptionById(redemption.Id)
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if !checkResourceScopeManage(c, membership, cleanRedemption.OwnerScope, cleanRedemption.OwnerId) {
 		return
 	}
 	if statusOnly == "" {
@@ -172,6 +218,15 @@ func UpdateRedemption(c *gin.Context) {
 		cleanRedemption.Name = redemption.Name
 		cleanRedemption.Quota = redemption.Quota
 		cleanRedemption.ExpiredTime = redemption.ExpiredTime
+		// 请求显式携带归属字段时，校验并更新归属（原归属已在上面校验可管理）。
+		if redemption.OwnerScope != "" || redemption.OwnerId != 0 {
+			ownerScope, ownerId, resolved := resolveManagedResourceScope(c, membership, redemption.OwnerScope, redemption.OwnerId)
+			if !resolved {
+				return
+			}
+			cleanRedemption.OwnerScope = ownerScope
+			cleanRedemption.OwnerId = ownerId
+		}
 	}
 	if statusOnly != "" {
 		cleanRedemption.Status = redemption.Status
@@ -190,6 +245,13 @@ func UpdateRedemption(c *gin.Context) {
 }
 
 func DeleteInvalidRedemption(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	rows, err := model.DeleteInvalidRedemptions()
 	if err != nil {
 		common.ApiError(c, err)
@@ -217,6 +279,22 @@ func DeleteRedemptionBatch(c *gin.Context) {
 	if err := c.ShouldBindJSON(&request); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !membership.All {
+		var redemptions []model.Redemption
+		if err := model.DB.Select("id", "owner_scope", "owner_id").Where("id IN ?", request.Ids).Find(&redemptions).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		for _, redemption := range redemptions {
+			if !checkResourceScopeManage(c, membership, redemption.OwnerScope, redemption.OwnerId) {
+				return
+			}
+		}
 	}
 	count, err := model.BatchDeleteRedemptions(request.Ids)
 	if err != nil {

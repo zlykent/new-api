@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { UserPermissions } from '@/stores/auth-store'
+import type {
+  UserOrganization,
+  UserPermissions,
+  UserTenantRole,
+} from '@/stores/auth-store'
 
 // ============================================================================
 // Profile Type Definitions
@@ -32,11 +36,51 @@ export interface ApiResponse<T = unknown> {
 }
 
 /**
+ * Quota allocated to the user as a member of an organization, team or project
+ */
+export interface UserTenantQuota {
+  /** Tenant scope of the membership */
+  scope: 'organization' | 'team' | 'project' | string
+  /** Organization, team or project ID */
+  resource_id: number
+  /** Membership record ID */
+  member_id: number
+  /** Resource identifier */
+  name: string
+  /** Resource display name */
+  display_name?: string
+  /** Parent organization ID for team or project quotas */
+  organization_id?: number
+  /** Parent organization identifier */
+  organization_name?: string
+  /** Parent organization display name */
+  organization_display_name?: string
+  /** Parent team ID for project quotas */
+  team_id?: number
+  /** Parent team identifier */
+  team_name?: string
+  /** Parent team display name */
+  team_display_name?: string
+  /** Member role inside the resource */
+  role?: string
+  /** Remaining quota allocated to the member */
+  quota: number
+  /** Quota consumed by the member */
+  quota_out: number
+}
+
+/**
  * User profile data
  */
 export interface UserProfile {
   has_password?: boolean
   permissions?: UserPermissions
+  /** Organization the user belongs to */
+  organization?: UserOrganization | null
+  /** Organization, team and project roles held by the user */
+  roles?: UserTenantRole[]
+  /** Personal quota allocated to the user in their organization, teams and projects */
+  tenant_quotas?: UserTenantQuota[]
   /** User ID */
   id: number
   /** Username */

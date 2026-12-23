@@ -496,9 +496,19 @@ func GetSelf(c *gin.Context) {
 	// The authenticated role is loaded from GetUserCache. It should equal the
 	// row role, but use it for capabilities so GetSelf and login/refresh remain
 	// consistent with the authorization decision made for this request.
-	permissions := calculateUserPermissions(userRole)
+	permissions, ok := responseData["permissions"].(map[string]any)
+	if !ok {
+		permissions = calculateUserPermissions(userRole)
+	}
 	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
 	responseData["permissions"] = permissions
+
+	tenantQuotas, err := model.ListUserTenantQuotas(id)
+	if err != nil {
+		common.SysLog(common.LogText("Failed to load tenant quotas for user %d: %v", id, err))
+		tenantQuotas = make([]model.UserTenantQuota, 0)
+	}
+	responseData["tenant_quotas"] = tenantQuotas
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -508,6 +518,16 @@ func GetSelf(c *gin.Context) {
 	return
 }
 
+// SelfOrganization describes the organization the signed-in user belongs to.
+// The profile page displays it and the dashboard uses its role to decide who
+// may open organization management.
+type SelfOrganization struct {
+	Id          int    `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+}
+
 // buildSelfUserData is the single safe dashboard-user DTO used by GetSelf,
 // login and refresh. It intentionally excludes password, management PAT and
 // administrator-only remarks.
@@ -515,6 +535,24 @@ func buildSelfUserData(user *model.User) map[string]any {
 	userSetting := user.GetSetting()
 	permissions := calculateUserPermissions(user.Role)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
+	// tenant_manager 标记任意组织管理员、团队/项目拥有者及管理员，用于前端放通租户资源管理入口。
+	permissions["tenant_manager"] = model.IsAnyTenantManager(user.Id)
+	var organization *SelfOrganization
+	if member, err := model.GetUserOrganizationMembership(user.Id); err == nil {
+		if org, err := model.GetOrganizationById(member.OrganizationId); err == nil {
+			organization = &SelfOrganization{
+				Id:          org.Id,
+				Name:        org.Name,
+				DisplayName: org.DisplayName,
+				Role:        member.Role,
+			}
+		}
+	}
+	roles, err := model.ListUserTenantRoles(user.Id)
+	if err != nil {
+		common.SysLog(common.LogText("Failed to load tenant roles for user %d: %v", user.Id, err))
+		roles = make([]model.UserTenantRole, 0)
+	}
 	return map[string]any{
 		"id":                user.Id,
 		"username":          user.Username,
@@ -541,6 +579,8 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"setting":           user.Setting,
 		"stripe_customer":   user.StripeCustomer,
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
+		"organization":      organization,
+		"roles":             roles,
 		"permissions":       permissions,
 	}
 }
@@ -1041,6 +1081,16 @@ func CreateUser(c *gin.Context) {
 		common.ApiErrorT(c, "Cannot create users with permission level equal to or higher than yourself")
 		return
 	}
+	exist, err := model.CheckUserExistOrDeleted(user.Username, "")
+	if err != nil {
+		common.SysLog(common.LogText("CheckUserExistOrDeleted error: %v", err))
+		common.ApiErrorT(c, "Database error, please contact the administrator")
+		return
+	}
+	if exist {
+		common.ApiErrorT(c, "Username already exists or has been deleted")
+		return
+	}
 	auditParams := map[string]any{"role": user.Role}
 	// Creating an administrator grants privilege just like promoting one.
 	if user.Role >= common.RoleAdminUser {
@@ -1066,6 +1116,11 @@ func CreateUser(c *gin.Context) {
 		authzTouched = touched
 		return err
 	}); err != nil {
+		// A concurrent request may have claimed the username after the pre-check.
+		if exist, checkErr := model.CheckUserExistOrDeleted(user.Username, ""); checkErr == nil && exist {
+			common.ApiErrorT(c, "Username already exists or has been deleted")
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}

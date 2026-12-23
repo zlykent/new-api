@@ -663,4 +663,78 @@ describe('metadata editing', () => {
     )
     client.clear()
   })
+
+  it('edits custom model info as JSON metadata and rejects non-object values', async () => {
+    useAuthStore.getState().auth.setUser({ id: 2, username: 'admin', role: 10 })
+    const modelWithInfo: Model = {
+      ...model,
+      model_info: { provider_note: 'custom', limits: { rpm: 60 } },
+    }
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/models/7') {
+        return { data: { success: true, data: modelWithInfo } }
+      }
+      if (url === '/api/vendors/') {
+        return {
+          data: {
+            success: true,
+            data: { items: [{ id: 3, name: 'Existing vendor' }] },
+          },
+        }
+      }
+      return { data: { success: true, data: { items: [] } } }
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, data: modelWithInfo } })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelsProvider>
+          <ModelMutateDrawer
+            open
+            onOpenChange={() => {}}
+            currentRow={modelWithInfo}
+          />
+        </ModelsProvider>
+      </QueryClientProvider>
+    )
+    const editor = await screen.findByRole('textbox', {
+      name: 'Custom model info',
+    })
+    await waitFor(() =>
+      expect(editor).toHaveValue(
+        JSON.stringify(modelWithInfo.model_info, null, 2)
+      )
+    )
+    const user = userEvent.setup()
+    fireEvent.input(editor, { target: { value: '[1, 2]' } })
+    await user.click(
+      screen.getByRole('button', { name: /Update Model|Save metadata/ })
+    )
+    expect(
+      await screen.findByText('Model info must be a JSON object')
+    ).toBeVisible()
+    expect(put).not.toHaveBeenCalled()
+    expect(get).toHaveBeenCalledWith('/api/models/7')
+    fireEvent.input(editor, {
+      target: { value: '{"custom_flag":true,"tier":2}' },
+    })
+    await user.click(
+      screen.getByRole('button', { name: /Update Model|Save metadata/ })
+    )
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/models/',
+        expect.objectContaining({
+          id: 7,
+          model_info: { custom_flag: true, tier: 2 },
+        }),
+        { skipBusinessError: true, skipErrorHandler: true }
+      )
+    )
+    client.clear()
+  })
 })

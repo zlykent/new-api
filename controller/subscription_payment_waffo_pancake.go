@@ -53,6 +53,11 @@ func SubscriptionRequestWaffoPancakePay(c *gin.Context) {
 	}
 
 	userId := c.GetInt("id")
+	// 受限归属的订阅计划仅归属范围内的用户可购买。
+	if !model.UserInResourceScope(userId, plan.OwnerScope, plan.OwnerId) {
+		common.ApiErrorT(c, "Subscription plan is not available")
+		return
+	}
 	user, err := model.GetUserById(userId, false)
 	if err != nil {
 		common.ApiError(c, err)

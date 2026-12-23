@@ -44,6 +44,7 @@ import {
   MODEL_PRICING_ISSUES_QUERY_KEY,
   type ModelPricingIssue,
 } from '@/features/system-settings/models/pricing-issues'
+import { ORGANIZATION_ROLE } from '@/features/tenants/constants'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -318,5 +319,93 @@ describe('model pricing badge', () => {
     ).toBeInTheDocument()
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
     expect(badgedEntries()).toHaveLength(0)
+  })
+})
+
+describe('organization management sidebar visibility', () => {
+  function SidebarEntries() {
+    const { navGroups } = useSidebarView()
+    const titles = navGroups.flatMap((group) =>
+      group.items.map((item) => item.title)
+    )
+    return (
+      <ul aria-label='Sidebar entries'>
+        {titles.map((title) => (
+          <li key={title}>{title}</li>
+        ))}
+      </ul>
+    )
+  }
+
+  async function renderSidebarEntries(role: number, organizationRole?: string) {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+      data: {
+        success: true,
+        data: url === '/api/option/model_pricing/issues' ? [] : {},
+      },
+    }))
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'alice',
+      role,
+      organization: organizationRole
+        ? {
+            id: 1,
+            name: 'acme',
+            display_name: 'Acme Inc',
+            role: organizationRole,
+          }
+        : null,
+    })
+    const router = createRouter({
+      routeTree: createRootRoute({ component: SidebarEntries }),
+      history: createMemoryHistory({ initialEntries: ['/dashboard/overview'] }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+  }
+
+  async function sidebarTitles() {
+    const list = await screen.findByRole('list', { name: 'Sidebar entries' })
+    return Array.from(list.querySelectorAll('li'), (item) => item.textContent)
+  }
+
+  it.each<{ name: string; role: number; organizationRole?: string }>([
+    { name: 'a platform user without an organization', role: ROLE.USER },
+    {
+      name: 'an organization member',
+      role: ROLE.USER,
+      organizationRole: ORGANIZATION_ROLE.MEMBER,
+    },
+  ])(
+    'hides Organizations for $name while keeping teams and projects',
+    async (row) => {
+      await renderSidebarEntries(row.role, row.organizationRole)
+      const titles = await sidebarTitles()
+      expect(titles).not.toContain('Organizations')
+      expect(titles).toContain('Teams')
+      expect(titles).toContain('Projects')
+    }
+  )
+
+  it.each<{ name: string; role: number; organizationRole?: string }>([
+    {
+      name: 'an organization admin',
+      role: ROLE.USER,
+      organizationRole: ORGANIZATION_ROLE.ADMIN,
+    },
+    { name: 'a global admin', role: ROLE.ADMIN },
+    { name: 'root', role: ROLE.SUPER_ADMIN },
+  ])('shows Organizations for $name', async (row) => {
+    await renderSidebarEntries(row.role, row.organizationRole)
+    expect(await sidebarTitles()).toContain('Organizations')
   })
 })

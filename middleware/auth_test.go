@@ -665,3 +665,28 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestTenantManagerAuthAllowsOrganizationAdministrator(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, model.DB.AutoMigrate(&model.OrganizationMember{}, &model.Team{}, &model.TeamMember{}, &model.Project{}, &model.ProjectMember{}))
+
+	orgAdmin := createMiddlewarePATUser(t, "tenant-org-admin", "tenant-org-admin-token")
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{
+		OrganizationId: 1, UserId: orgAdmin.Id, Role: model.OrganizationRoleAdmin, CreatedAt: time.Now().Unix(),
+	}).Error)
+	orgMember := createMiddlewarePATUser(t, "tenant-org-member", "tenant-org-member-token")
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{
+		OrganizationId: 1, UserId: orgMember.Id, Role: model.OrganizationRoleMember, CreatedAt: time.Now().Unix(),
+	}).Error)
+
+	router := gin.New()
+	router.GET("/api/group/", TenantManagerAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	response := middlewareBearerRequest(router, "/api/group/", "tenant-org-admin-token")
+	require.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+
+	response = middlewareBearerRequest(router, "/api/group/", "tenant-org-member-token")
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), "AUTH_INSUFFICIENT_PRIVILEGE")
+}

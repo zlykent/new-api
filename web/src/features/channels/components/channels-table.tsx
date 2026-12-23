@@ -45,6 +45,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { hasPermission } from '@/lib/admin-permissions'
@@ -326,11 +327,14 @@ export function ChannelsTable() {
     defaultMode: 'card',
   })
   const user = useAuthStore((state) => state.auth.user)
+  const isAdmin = useIsGlobalAdmin()
   const sortField = (sorting[0]?.id ??
     (idSort ? 'id' : 'priority')) as ChannelSortBy
   const sortDesc = sorting[0]?.desc ?? true
   const [reorderEnabled, setReorderEnabled] = useState(false)
+  // 渠道优先级重排作用于全站渠道，仅全局管理员可用。
   const canReorder =
+    isAdmin &&
     sortField === 'priority' &&
     !enableTagMode &&
     hasPermission(user, 'channel', 'write')
@@ -369,7 +373,9 @@ export function ChannelsTable() {
   let dragReason: 'sort' | 'tag' | 'permission' | 'busy' | null = null
   if (sortField !== 'priority') dragReason = 'sort'
   else if (enableTagMode) dragReason = 'tag'
-  else if (!hasPermission(user, 'channel', 'write')) dragReason = 'permission'
+  else if (!isAdmin || !hasPermission(user, 'channel', 'write')) {
+    dragReason = 'permission'
+  }
   else if (priorityOrder.saving || isFetching) dragReason = 'busy'
 
   const dragControls = useMemo(

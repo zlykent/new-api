@@ -21,7 +21,7 @@ import z from 'zod'
 
 import { Redemptions } from '@/features/redemption-codes'
 import { REDEMPTION_FILTER_VALUES } from '@/features/redemption-codes/constants'
-import { ROLE } from '@/lib/roles'
+import { canAccessTenantResources } from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
 const redemptionsSearchSchema = z.object({
@@ -35,7 +35,7 @@ export const Route = createFileRoute('/_authenticated/redemption-codes/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    if (!auth.user || auth.user.role < ROLE.ADMIN) {
+    if (!canAccessTenantResources(auth.user)) {
       throw redirect({
         to: '/403',
       })

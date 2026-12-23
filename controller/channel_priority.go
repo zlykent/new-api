@@ -10,6 +10,13 @@ import (
 )
 
 func GetChannelPriorityOrder(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	order, err := model.GetChannelPriorityOrder()
 	if err != nil {
 		common.ApiError(c, err)
@@ -19,6 +26,13 @@ func GetChannelPriorityOrder(c *gin.Context) {
 }
 
 func ReorderChannelPriority(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	var move model.ChannelPriorityMove
 	if err := common.DecodeJson(c.Request.Body, &move); err != nil {
 		common.ApiErrorT(c, "Invalid channel priority move")

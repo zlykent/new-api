@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { ORGANIZATION_ROLE } from '@/features/tenants/constants'
 import type { AuthUser } from '@/stores/auth-store'
 
 import { ROLE } from './roles'
@@ -75,6 +76,27 @@ export const EMPTY_PERMISSION_CATALOG: PermissionCatalog = {
   roles: [],
 }
 
+// canAccessTenantResources 判断用户是否可以进入租户资源管理界面：
+// 全局管理员或任意组织管理员、团队/项目拥有者及管理员。
+export function canAccessTenantResources(
+  user: AuthUser | null | undefined
+): boolean {
+  if (!user) return false
+  return user.role >= ROLE.ADMIN || user.permissions?.tenant_manager === true
+}
+
+// canManageOrganizations 判断用户是否可以进入组织管理界面：
+// 全局管理员与组织管理员可以管理组织成员；平台普通用户只在个人资料中查看所属组织。
+export function canManageOrganizations(
+  user: AuthUser | null | undefined
+): boolean {
+  if (!user) return false
+  return (
+    user.role >= ROLE.ADMIN ||
+    user.organization?.role === ORGANIZATION_ROLE.ADMIN
+  )
+}
+
 export function hasPermission(
   user: AuthUser | null | undefined,
   resource: string,
@@ -82,6 +104,14 @@ export function hasPermission(
 ): boolean {
   if (!user) return false
   if (user.role === ROLE.SUPER_ADMIN) return true
+  // 非全局管理员的租户管理员可管理渠道资源，具体归属范围由后端按资源校验。
+  if (
+    resource === ADMIN_PERMISSION_RESOURCES.CHANNEL &&
+    user.role < ROLE.ADMIN &&
+    user.permissions?.tenant_manager === true
+  ) {
+    return true
+  }
   return user.permissions?.admin_permissions?.[resource]?.[action] === true
 }
 

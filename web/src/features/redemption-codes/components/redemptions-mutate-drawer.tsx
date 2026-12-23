@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { type FormEvent, useEffect, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -50,6 +50,12 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { ResourceScopeField } from '@/features/tenants/components/resource-scope-field'
+import { isResourceScopeOwnerMissing } from '@/features/tenants/lib/resource-scope'
+import {
+  useApplyDefaultResourceScope,
+  useDefaultResourceScope,
+} from '@/features/tenants/lib/resource-scope-options'
 import {
   formatQuotaWithCurrency,
   getCurrencyDisplay,
@@ -105,9 +111,22 @@ export function RedemptionsMutateDrawer({
     null
   )
 
+  const defaultScope = useDefaultResourceScope()
   const form = useForm<RedemptionFormValues>({
     resolver: zodResolver(getRedemptionFormSchema(t)),
     defaultValues: REDEMPTION_FORM_DEFAULT_VALUES,
+  })
+  const ownerScope = useWatch({ control: form.control, name: 'owner_scope' })
+  const ownerId = useWatch({ control: form.control, name: 'owner_id' })
+  // 新建兑换码时应用非全局管理员可用的默认归属范围。
+  useApplyDefaultResourceScope({
+    active: open && !isUpdate,
+    defaultScope,
+    scope: ownerScope,
+    onApply: (nextScope) => {
+      form.setValue('owner_scope', nextScope, { shouldDirty: false })
+      form.setValue('owner_id', 0, { shouldDirty: false })
+    },
   })
 
   // Load existing data when updating
@@ -169,6 +188,10 @@ export function RedemptionsMutateDrawer({
 
   const onSubmit = async (data: RedemptionFormValues) => {
     if (isUpdate && (!currentRow || !loadedRedemption || !isUpdateReady)) {
+      return
+    }
+    if (isResourceScopeOwnerMissing(data.owner_scope, data.owner_id)) {
+      toast.error(t('Resource scope owner is required'))
       return
     }
 
@@ -427,6 +450,24 @@ export function RedemptionsMutateDrawer({
                       )}
                     />
                   )}
+
+                  <ResourceScopeField
+                    scope={ownerScope}
+                    ownerId={ownerId}
+                    onScopeChange={(nextScope) =>
+                      form.setValue('owner_scope', nextScope, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      })
+                    }
+                    onOwnerIdChange={(nextOwnerId) =>
+                      form.setValue('owner_id', nextOwnerId, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      })
+                    }
+                    idPrefix='redemption-scope'
+                  />
                 </SideDrawerSection>
               </fieldset>
             </form>

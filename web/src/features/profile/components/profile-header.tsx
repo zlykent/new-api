@@ -16,20 +16,44 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Activity, BarChart3, WalletCards } from 'lucide-react'
+import {
+  Activity,
+  BarChart3,
+  Building2,
+  FolderKanban,
+  type LucideIcon,
+  Users,
+  WalletCards,
+} from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
-import { StatusBadge } from '@/components/status-badge'
+import { StatusBadge, type StatusVariant } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Card, CardContent } from '@/components/ui/card'
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatCompactNumber, formatQuota } from '@/lib/format'
-import { getRoleLabel } from '@/lib/roles'
+import { getRoleLabel, getTenantRoleLabel } from '@/lib/roles'
 
 import { getDisplayName } from '../lib'
 import type { UserProfile } from '../types'
+
+const TENANT_ROLE_VARIANTS: Record<string, StatusVariant> = {
+  organization_admin: 'purple',
+  team_owner: 'blue',
+  team_admin: 'blue',
+  project_owner: 'cyan',
+  project_admin: 'cyan',
+}
+
+const TENANT_ROLE_ICONS: Record<string, LucideIcon> = {
+  organization_admin: Building2,
+  team_owner: Users,
+  team_admin: Users,
+  project_owner: FolderKanban,
+  project_admin: FolderKanban,
+}
 
 // ============================================================================
 // Profile Header Component
@@ -84,6 +108,11 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
   const avatarFallback = getUserAvatarFallback(avatarName)
   const avatarFallbackStyle = getUserAvatarStyle(avatarName)
   const roleLabel = getRoleLabel(profile.role)
+  const organizationName =
+    profile.organization?.display_name?.trim() ||
+    profile.organization?.name ||
+    ''
+  const tenantRoles = profile.roles ?? []
   const stats: {
     label: string
     value: string
@@ -158,7 +187,43 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
                   <span className='truncate'>{profile.group}</span>
                 </>
               )}
+              {organizationName && (
+                <>
+                  <span>•</span>
+                  <span className='inline-flex min-w-0 items-center gap-1'>
+                    <Building2
+                      className='size-3.5 shrink-0'
+                      aria-hidden='true'
+                    />
+                    <span className='sr-only'>{t('Organization')}:</span>
+                    <span className='truncate'>{organizationName}</span>
+                  </span>
+                </>
+              )}
             </div>
+
+            {tenantRoles.length > 0 && (
+              <div className='flex flex-wrap items-center gap-1.5'>
+                {tenantRoles.map((role) => {
+                  const resourceName =
+                    role.display_name?.trim() || role.name || ''
+                  const tenantRoleLabel = getTenantRoleLabel(role.role)
+                  return (
+                    <StatusBadge
+                      key={`${role.scope}-${role.resource_id}-${role.role}`}
+                      icon={TENANT_ROLE_ICONS[role.role]}
+                      label={
+                        resourceName
+                          ? `${tenantRoleLabel} · ${resourceName}`
+                          : tenantRoleLabel
+                      }
+                      variant={TENANT_ROLE_VARIANTS[role.role] ?? 'neutral'}
+                      copyable={false}
+                    />
+                  )
+                })}
+              </div>
+            )}
           </div>
         </div>
       </CardContent>

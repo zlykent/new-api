@@ -29,12 +29,16 @@ import { LanguagePreferencesCard } from './components/language-preferences-card'
 import { ProfileHeader } from './components/profile-header'
 import { ProfileSettingsCard } from './components/profile-settings-card'
 import { SidebarModulesCard } from './components/sidebar-modules-card'
+import { TenantQuotasCard } from './components/tenant-quotas-card'
 import { useProfile } from './hooks'
 
 export function Profile() {
   const { profile, loading, refreshProfile } = useProfile()
   const { status } = useStatus()
   const permissions = useAuthStore((s) => s.auth.user?.permissions)
+
+  const tenantQuotas = profile?.tenant_quotas ?? []
+  const showTenantQuotas = loading || tenantQuotas.length > 0
 
   const checkinEnabled = status?.checkin_enabled === true
   const turnstileEnabled = !!(
@@ -53,6 +57,12 @@ export function Profile() {
           <CardStaggerItem>
             <ProfileHeader profile={profile} loading={loading} />
           </CardStaggerItem>
+
+          {showTenantQuotas && (
+            <CardStaggerItem>
+              <TenantQuotasCard quotas={tenantQuotas} loading={loading} />
+            </CardStaggerItem>
+          )}
 
           <CardStaggerItem>
             <div className='grid gap-4 sm:gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(360px,0.46fr)] xl:items-start'>

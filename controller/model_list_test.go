@@ -327,11 +327,25 @@ func TestModelSquareOrderFollowsSavedSetting(t *testing.T) {
 			}
 
 			// The admin preview offers the models of every group.
+			// 模型广场排序仅由全局管理员配置，预览接口需以全局管理员身份调用。
+			previewRecorder := httptest.NewRecorder()
+			previewCtx, _ := gin.CreateTestContext(previewRecorder)
+			previewCtx.Request = httptest.NewRequest(http.MethodGet, "/api/models/square_usage?days=7", nil)
+			previewCtx.Set("id", 1)
+			previewCtx.Set("role", common.RoleRootUser)
+			GetModelSquareUsage(previewCtx)
+			require.Equal(t, http.StatusOK, previewRecorder.Code)
+			var previewResponse struct {
+				Success bool               `json:"success"`
+				Data    []modelSquareUsage `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(previewRecorder.Body.Bytes(), &previewResponse))
+			require.True(t, previewResponse.Success)
 			assert.ElementsMatch(t, []modelSquareUsage{
 				{ModelName: "alpha"},
 				{ModelName: "gamma"},
 				{ModelName: "vip-only", Icon: "Vip.Color", VendorName: "Acme", VendorIcon: "Acme.Color"},
-			}, modelSquareData[[]modelSquareUsage](t, GetModelSquareUsage, "/api/models/square_usage?days=7", ""))
+			}, previewResponse.Data)
 
 			require.NoError(t, db.AutoMigrate(&model.QuotaData{}))
 			now := time.Now().Unix()

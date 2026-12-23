@@ -33,9 +33,15 @@ func GetSubscriptionPlans(c *gin.Context) {
 		common.ApiSuccess(c, []SubscriptionPlanDTO{})
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 
 	var plans []model.SubscriptionPlan
-	if err := model.DB.Where("enabled = ?", true).Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
+	// 仅返回当前用户可见范围内的启用计划（公共 + 所属组织/团队/项目）。
+	query := membership.ApplyVisibleScope(model.DB.Where("enabled = ?", true))
+	if err := query.Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -118,8 +124,13 @@ func SubscriptionRequestBalancePay(c *gin.Context) {
 // ---- Admin APIs ----
 
 func AdminListSubscriptionPlans(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
 	var plans []model.SubscriptionPlan
-	if err := model.DB.Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
+	// 列表展示公共计划（只读）与当前用户可管理范围内的租户计划。
+	if err := membership.ApplyManagedScope(model.DB.Order("sort_order desc, id desc")).Find(&plans).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -203,6 +214,17 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 		common.ApiErrorT(c, "Custom reset cycle must be greater than 0 seconds")
 		return
 	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	// 非全局管理员只能将计划创建在自己可管理的组织、团队或项目下。
+	ownerScope, ownerId, resolved := resolveManagedResourceScope(c, membership, req.Plan.OwnerScope, req.Plan.OwnerId)
+	if !resolved {
+		return
+	}
+	req.Plan.OwnerScope = ownerScope
+	req.Plan.OwnerId = ownerId
 	err := model.DB.Create(&req.Plan).Error
 	if err != nil {
 		common.ApiError(c, err)
@@ -220,6 +242,18 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
 	if id <= 0 {
 		common.ApiErrorT(c, "Invalid ID")
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	var originPlan model.SubscriptionPlan
+	if err := model.DB.Select("id", "owner_scope", "owner_id").First(&originPlan, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !checkResourceScopeManage(c, membership, originPlan.OwnerScope, originPlan.OwnerId) {
 		return
 	}
 	var req AdminUpsertSubscriptionPlanRequest
@@ -277,6 +311,16 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 		common.ApiErrorT(c, "Custom reset cycle must be greater than 0 seconds")
 		return
 	}
+	// 请求显式携带归属字段时校验新归属；原归属已在事务前校验可管理。
+	updateOwnerScope := req.Plan.OwnerScope != "" || req.Plan.OwnerId != 0
+	newOwnerScope, newOwnerId := "", 0
+	if updateOwnerScope {
+		var resolved bool
+		newOwnerScope, newOwnerId, resolved = resolveManagedResourceScope(c, membership, req.Plan.OwnerScope, req.Plan.OwnerId)
+		if !resolved {
+			return
+		}
+	}
 
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		// update plan (allow zero values updates with map)
@@ -300,6 +344,10 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 			"quota_reset_period":         req.Plan.QuotaResetPeriod,
 			"quota_reset_custom_seconds": req.Plan.QuotaResetCustomSeconds,
 			"updated_at":                 common.GetTimestamp(),
+		}
+		if updateOwnerScope {
+			updateMap["owner_scope"] = newOwnerScope
+			updateMap["owner_id"] = newOwnerId
 		}
 		if req.Plan.AllowBalancePay != nil {
 			updateMap["allow_balance_pay"] = *req.Plan.AllowBalancePay
@@ -332,6 +380,18 @@ func AdminUpdateSubscriptionPlanStatus(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
 	if id <= 0 {
 		common.ApiErrorT(c, "Invalid ID")
+		return
+	}
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	var plan model.SubscriptionPlan
+	if err := model.DB.Select("id", "owner_scope", "owner_id").First(&plan, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !checkResourceScopeManage(c, membership, plan.OwnerScope, plan.OwnerId) {
 		return
 	}
 	var req AdminUpdateSubscriptionPlanStatusRequest

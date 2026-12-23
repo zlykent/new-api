@@ -23,9 +23,11 @@ type Redemption struct {
 	UsedUserId   int            `json:"used_user_id"`
 	DeletedAt    gorm.DeletedAt `gorm:"index"`
 	ExpiredTime  int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
+	// ResourceScope 描述兑换码的归属：公共、组织、团队或项目。
+	ResourceScope
 }
 
-func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
+func GetAllRedemptions(membership *TenantScopeMembership, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
 	// 开始事务
 	tx := DB.Begin()
 	if tx.Error != nil {
@@ -37,15 +39,18 @@ func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total 
 		}
 	}()
 
+	// 按当前用户的租户管理范围过滤：公共只读 + 可管理的组织/团队/项目范围。
+	query := membership.ApplyManagedScope(tx.Model(&Redemption{}))
+
 	// 获取总数
-	err = tx.Model(&Redemption{}).Count(&total).Error
+	err = query.Count(&total).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
 
 	// 获取分页数据
-	err = tx.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
+	err = query.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
@@ -59,7 +64,7 @@ func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total 
 	return redemptions, total, nil
 }
 
-func SearchRedemptions(keyword string, status string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
+func SearchRedemptions(membership *TenantScopeMembership, keyword string, status string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return nil, 0, tx.Error
@@ -70,7 +75,8 @@ func SearchRedemptions(keyword string, status string, startIdx int, num int) (re
 		}
 	}()
 
-	query := tx.Model(&Redemption{})
+	// 按当前用户的租户管理范围过滤：公共只读 + 可管理的组织/团队/项目范围。
+	query := membership.ApplyManagedScope(tx.Model(&Redemption{}))
 
 	if keyword != "" {
 		if id, err := strconv.Atoi(keyword); err == nil {
@@ -152,6 +158,10 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if err != nil {
 			return errors.New("invalid redemption code")
 		}
+		// 受限归属的兑换码仅归属范围内的用户可兑换；对外返回与无效兑换码一致，避免泄露存在性。
+		if !userInResourceScopeWithDB(tx, userId, redemption.OwnerScope, redemption.OwnerId) {
+			return errors.New("invalid redemption code")
+		}
 		if redemption.Status != common.RedemptionCodeStatusEnabled {
 			return errors.New("redemption code already used")
 		}
@@ -211,7 +221,7 @@ func (redemption *Redemption) Update() error {
 		return err
 	}
 	var err error
-	err = DB.Model(redemption).Select("name", "status", "quota", "redeemed_time", "expired_time").Updates(redemption).Error
+	err = DB.Model(redemption).Select("name", "status", "quota", "redeemed_time", "expired_time", "owner_scope", "owner_id").Updates(redemption).Error
 	return err
 }
 

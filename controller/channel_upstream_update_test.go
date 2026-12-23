@@ -312,6 +312,9 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
 	ctx.Request.Header.Set("Content-Type", "application/json")
+	// 编辑已有渠道的模型预览要求管理员可管理该渠道，这里模拟全局管理员上下文。
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
 	FetchModels(ctx)
 
 	var response struct {
@@ -604,6 +607,9 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/upstream-models/detect-all", nil)
+	// 全量上游模型检测仅允许全局管理员发起。
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
 
 	DetectAllChannelUpstreamModelUpdates(ctx)
 

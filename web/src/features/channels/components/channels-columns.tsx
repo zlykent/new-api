@@ -46,6 +46,9 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ResourceScopeBadge } from '@/features/tenants/components/resource-scope-badge'
+import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { toIntlLocale } from '@/i18n/languages'
 import {
   formatCurrencyFromUSD,
@@ -130,8 +133,11 @@ function parseIonetMeta(otherInfo: string | null | undefined): null | {
  * Upstream update tags (+N / -N) shown on channel name for model-fetchable channels
  */
 function UpstreamUpdateTags({ channel }: { channel: Channel }) {
+  const { t } = useTranslation()
   const { upstream, setCurrentRow } = useChannels()
   const modelFetchable = useChannelModelFetchable(channel)
+  const isAdmin = useIsGlobalAdmin()
+  const canManage = canManageResourceScope(channel.owner_scope, isAdmin)
   if (!modelFetchable) {
     return null
   }
@@ -147,6 +153,21 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
     return null
   }
 
+  const openUpdateModal = (
+    e: React.MouseEvent,
+    tab: 'add' | 'remove'
+  ) => {
+    e.stopPropagation()
+    if (!canManage) return
+    setCurrentRow(channel)
+    upstream.openModal(
+      channel,
+      meta.pendingAddModels,
+      meta.pendingRemoveModels,
+      tab
+    )
+  }
+
   return (
     <div className='flex items-center gap-0.5'>
       {addCount > 0 && (
@@ -155,17 +176,13 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
           variant='success'
           size='sm'
           copyable={false}
-          className='cursor-pointer'
-          onClick={(e: React.MouseEvent) => {
-            e.stopPropagation()
-            setCurrentRow(channel)
-            upstream.openModal(
-              channel,
-              meta.pendingAddModels,
-              meta.pendingRemoveModels,
-              'add'
-            )
-          }}
+          className={
+            canManage ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+          }
+          title={
+            canManage ? undefined : t('No permission to perform this action')
+          }
+          onClick={(e: React.MouseEvent) => openUpdateModal(e, 'add')}
         />
       )}
       {removeCount > 0 && (
@@ -174,17 +191,13 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
           variant='danger'
           size='sm'
           copyable={false}
-          className='cursor-pointer'
-          onClick={(e: React.MouseEvent) => {
-            e.stopPropagation()
-            setCurrentRow(channel)
-            upstream.openModal(
-              channel,
-              meta.pendingAddModels,
-              meta.pendingRemoveModels,
-              'remove'
-            )
-          }}
+          className={
+            canManage ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+          }
+          title={
+            canManage ? undefined : t('No permission to perform this action')
+          }
+          onClick={(e: React.MouseEvent) => openUpdateModal(e, 'remove')}
         />
       )}
     </div>
@@ -195,6 +208,7 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
  * Priority cell component with inline editing
  */
 function PriorityCell({ channel }: { channel: Channel }) {
+  const isAdmin = useIsGlobalAdmin()
   if (isTagAggregateRow(channel)) {
     return <TagPriorityCell channel={channel} />
   }
@@ -205,6 +219,7 @@ function PriorityCell({ channel }: { channel: Channel }) {
       value={channel.priority}
       field='priority'
       min={-999}
+      disabled={!canManageResourceScope(channel.owner_scope, isAdmin)}
     />
   )
 }
@@ -212,21 +227,29 @@ function PriorityCell({ channel }: { channel: Channel }) {
 function TagPriorityCell({ channel }: { channel: TagRow }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const isAdmin = useIsGlobalAdmin()
   const priority = channel.priority
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
   const channelCount = channel.children?.length || 0
+  const canManageTag =
+    channelCount > 0 &&
+    channel.children.every((child) =>
+      canManageResourceScope(child.owner_scope, isAdmin)
+    )
 
   return (
     <>
       <NumericSpinnerInput
         value={priority ?? 0}
         onChange={(value) => {
+          if (!canManageTag) return
           setPendingValue(value)
           setConfirmOpen(true)
         }}
         min={-999}
+        disabled={!canManageTag}
       />
       <ConfirmDialog
         open={confirmOpen}
@@ -238,7 +261,7 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
         )}
         confirmText={t('Update')}
         handleConfirm={() => {
-          if (pendingValue !== null) {
+          if (canManageTag && pendingValue !== null) {
             handleUpdateTagField(tag, 'priority', pendingValue, queryClient)
           }
           setConfirmOpen(false)
@@ -253,11 +276,13 @@ function ChannelFieldCell({
   value,
   field,
   min,
+  disabled = false,
 }: {
   channelId: number
   value: number | null | undefined
   field: 'priority' | 'weight'
   min: number
+  disabled?: boolean
 }) {
   const queryClient = useQueryClient()
   const fieldUpdateScheduler = useMemo(
@@ -276,6 +301,7 @@ function ChannelFieldCell({
       onChange={fieldUpdateScheduler.schedule}
       onCommit={fieldUpdateScheduler.flush}
       min={min}
+      disabled={disabled}
     />
   )
 }
@@ -284,6 +310,7 @@ function ChannelFieldCell({
  * Weight cell component with inline editing
  */
 function WeightCell({ channel }: { channel: Channel }) {
+  const isAdmin = useIsGlobalAdmin()
   if (isTagAggregateRow(channel)) {
     return <TagWeightCell channel={channel} />
   }
@@ -294,6 +321,7 @@ function WeightCell({ channel }: { channel: Channel }) {
       value={channel.weight}
       field='weight'
       min={0}
+      disabled={!canManageResourceScope(channel.owner_scope, isAdmin)}
     />
   )
 }
@@ -301,21 +329,29 @@ function WeightCell({ channel }: { channel: Channel }) {
 function TagWeightCell({ channel }: { channel: TagRow }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const isAdmin = useIsGlobalAdmin()
   const weight = channel.weight
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
   const channelCount = channel.children?.length || 0
+  const canManageTag =
+    channelCount > 0 &&
+    channel.children.every((child) =>
+      canManageResourceScope(child.owner_scope, isAdmin)
+    )
 
   return (
     <>
       <NumericSpinnerInput
         value={weight ?? 0}
         onChange={(value) => {
+          if (!canManageTag) return
           setPendingValue(value)
           setConfirmOpen(true)
         }}
         min={0}
+        disabled={!canManageTag}
       />
       <ConfirmDialog
         open={confirmOpen}
@@ -327,7 +363,7 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
         )}
         confirmText={t('Update')}
         handleConfirm={() => {
-          if (pendingValue !== null) {
+          if (canManageTag && pendingValue !== null) {
             handleUpdateTagField(tag, 'weight', pendingValue, queryClient)
           }
           setConfirmOpen(false)
@@ -352,6 +388,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const queryClient = useQueryClient()
   const layout = useContext(ChannelRowActionsLayoutContext)
   const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
+  const isAdmin = useIsGlobalAdmin()
+  const canManage = canManageResourceScope(channel.owner_scope, isAdmin)
   const isTagRow = isTagAggregateRow(channel)
   const balance = channel.balance || 0
   const usedQuota = channel.used_quota || 0
@@ -477,6 +515,9 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     channel.type === CHANNEL_TYPE_SGLANG ? t('SGLang status') : t('vLLM status')
 
   const handleClickUpdate = async () => {
+    if (!canManage) {
+      return
+    }
     if (isInferenceChannel) {
       setCurrentRow(channel)
       setOpen('inference-status')
@@ -541,7 +582,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   let remainingTooltipLabel = remainingLabel
   if (!sensitiveVisible) {
     remainingTooltipLabel = maskedRemainingLabel
-  } else if (channel.type === 57) {
+  } else if (channel.type === 57 && canManage) {
     remainingTooltipLabel = t('Click to view Codex usage')
   } else if (isInferenceChannel) {
     remainingTooltipLabel = inferenceStatusLabel
@@ -558,7 +599,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     if (usedPercent >= 70) remainingBadgeVariant = 'warning'
     if (usedPercent >= 90) remainingBadgeVariant = 'danger'
   }
-  const balanceClickable = !isInferenceChannel && balanceQueryable
+  const balanceClickable = !isInferenceChannel && balanceQueryable && canManage
   const remainingBadge = (
     <StatusBadge
       label={remainingBadgeLabel}
@@ -602,6 +643,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
                   size='sm'
                   className='h-auto rounded-full p-0'
                   aria-haspopup='dialog'
+                  disabled={!canManage}
                   onClick={handleClickUpdate}
                 >
                   {remainingBadge}
@@ -849,6 +891,24 @@ export function useChannelsColumns(
         },
         size: 260,
         minSize: 200,
+      },
+
+      // 资源归属列
+      {
+        id: 'owner_scope',
+        header: t('Resource scope'),
+        meta: { mobileHidden: true },
+        enableSorting: false,
+        cell: ({ row }) =>
+          isTagAggregateRow(row.original) ? (
+            <span className='text-muted-foreground text-sm'>-</span>
+          ) : (
+            <ResourceScopeBadge
+              ownerScope={row.original.owner_scope}
+              ownerId={row.original.owner_id}
+            />
+          ),
+        size: 190,
       },
 
       // Type column

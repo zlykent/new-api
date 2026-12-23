@@ -50,6 +50,22 @@ func GetGroupEnabledModels(group string) []string {
 	return models
 }
 
+// GetGroupEnabledModelsInTenantScope 返回分组内且对租户上下文可见渠道上的已启用模型。
+// 未绑定租户时仅公共渠道可见，与 relay 选渠道的租户隔离规则一致。
+func GetGroupEnabledModelsInTenantScope(group string, tenant *TenantContext) []string {
+	if group == "" {
+		return nil
+	}
+	var models []string
+	// 使用 LEFT JOIN 保留历史仅配置了 abilities、缺少渠道行的数据，其归属按公共渠道处理。
+	query := DB.Table("abilities").
+		Joins("LEFT JOIN channels ON abilities.channel_id = channels.id").
+		Where("abilities."+commonGroupCol+" = ? AND abilities.enabled = ?", group, true)
+	query = applyTenantScopeFilter(query, tenant)
+	query.Distinct("abilities.model").Pluck("abilities.model", &models)
+	return models
+}
+
 // PluginReadChannels retains the channel and group behind each visible
 // model. A model name alone cannot establish which plugin or project owns it.
 func PluginReadChannels(ctx context.Context, groups []string, pinnedID int) ([]Channel, map[int][]Ability, error) {
@@ -106,6 +122,20 @@ func GetEnabledModels() []string {
 	var models []string
 	// Find distinct models
 	DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models)
+	return models
+}
+
+// GetEnabledModelsInScope 返回指定租户范围可见渠道的已启用模型名称。
+func GetEnabledModelsInScope(m *TenantScopeMembership) []string {
+	if m == nil || m.All {
+		return GetEnabledModels()
+	}
+	visibleChannels := m.ApplyVisibleScope(DB.Model(&Channel{}).Select("id"))
+	var models []string
+	DB.Table("abilities").
+		Where("enabled = ? AND channel_id IN (?)", true, visibleChannels).
+		Distinct("model").
+		Pluck("model", &models)
 	return models
 }
 

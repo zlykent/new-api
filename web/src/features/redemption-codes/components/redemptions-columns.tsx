@@ -28,6 +28,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ResourceScopeBadge } from '@/features/tenants/components/resource-scope-badge'
 import { formatQuota, formatTimestampToDate } from '@/lib/format'
 
 import { REDEMPTION_FILTER_EXPIRED, REDEMPTION_STATUSES } from '../constants'
@@ -80,6 +81,19 @@ export function useRedemptionsColumns(): ColumnDef<Redemption>[] {
         <span className='font-medium'>{row.getValue('name')}</span>
       ),
       size: 180,
+    },
+    {
+      id: 'owner_scope',
+      header: t('Resource scope'),
+      meta: { mobileHidden: true },
+      enableSorting: false,
+      cell: ({ row }) => (
+        <ResourceScopeBadge
+          ownerScope={row.original.owner_scope}
+          ownerId={row.original.owner_id}
+        />
+      ),
+      size: 190,
     },
     {
       accessorKey: 'status',

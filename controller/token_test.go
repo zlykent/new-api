@@ -37,6 +37,7 @@ type tokenAPIResponse struct {
 
 type tokenPageResponse struct {
 	Items []tokenResponseItem `json:"items"`
+	Total int                 `json:"total"`
 }
 
 type tokenResponseItem struct {
@@ -117,7 +118,23 @@ func setupTokenControllerTestDB(t *testing.T) *gorm.DB {
 
 	db := openTokenControllerTestDB(t)
 	migrateTokenControllerTestDB(t, db)
+	migrateTokenControllerTenantTables(t, db)
 	return db
+}
+
+// migrateTokenControllerTenantTables 迁移令牌可见范围查询所需的用户与租户表。
+func migrateTokenControllerTenantTables(t *testing.T, db *gorm.DB) {
+	t.Helper()
+
+	require.NoError(t, db.AutoMigrate(
+		&model.User{},
+		&model.Organization{},
+		&model.OrganizationMember{},
+		&model.Team{},
+		&model.TeamMember{},
+		&model.Project{},
+		&model.ProjectMember{},
+	))
 }
 
 func openTokenControllerExternalDB(t *testing.T, dialect string, dsn string) (*gorm.DB, *bool) {
@@ -494,6 +511,255 @@ func TestSearchTokensMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+// setupTokenVisibilityTestDB 为令牌可见性测试准备数据库：SQLite 使用内存库，MySQL 与 PostgreSQL 使用隔离数据库。
+func setupTokenVisibilityTestDB(t *testing.T, kind string, dsn string, dbType common.DatabaseType) *gorm.DB {
+	t.Helper()
+
+	t.Setenv("LOG_SQL_DSN", "")
+	if kind == "sqlite" {
+		db := setupTokenControllerTestDB(t)
+		// Initialize production column quoting for batch key lookups.
+		require.NoError(t, model.InitLogDB())
+		return db
+	}
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousRedis := common.RedisEnabled
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.RedisEnabled = previousRedis
+	})
+	common.RedisEnabled = false
+	db, _ := newAuditTestDatabase(t, kind, dsn)
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dbType, dbType)
+	migrateTokenControllerTestDB(t, db)
+	migrateTokenControllerTenantTables(t, db)
+	require.NoError(t, model.InitLogDB())
+	return db
+}
+
+func TestTokenListingVisibilityIncludesManageableServiceAccounts(t *testing.T) {
+	actorCases := []struct {
+		name       string
+		actor      string
+		wantListed []string
+	}{
+		{
+			name:       "organization admin sees organization and its team keys",
+			actor:      "orgAdmin",
+			wantListed: []string{"personal-orgAdmin", "sa-org-a", "sa-team-a", "sa-project-a"},
+		},
+		{
+			name:       "team admin sees team and project keys",
+			actor:      "teamAdmin",
+			wantListed: []string{"personal-teamAdmin", "sa-team-a", "sa-project-a"},
+		},
+		{
+			name:       "team owner sees team and project keys",
+			actor:      "teamOwner",
+			wantListed: []string{"personal-teamOwner", "sa-team-a", "sa-project-a"},
+		},
+		{
+			name:       "team member sees only personal keys",
+			actor:      "teamMember",
+			wantListed: []string{"personal-teamMember"},
+		},
+		{
+			name:       "outsider sees only personal keys",
+			actor:      "outsider",
+			wantListed: []string{"personal-outsider"},
+		},
+		{
+			name:       "global admin sees every service account key",
+			actor:      "globalAdmin",
+			wantListed: []string{"personal-globalAdmin", "sa-org-a", "sa-org-b", "sa-team-a", "sa-project-a", "sa-team-b"},
+		},
+	}
+	for _, database := range []struct {
+		name, env string
+		typ       common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "TEST_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(database.name, func(t *testing.T) {
+			dsn := os.Getenv(database.env)
+			if database.env != "" && dsn == "" {
+				t.Skip(database.env + " is not configured")
+			}
+			db := setupTokenVisibilityTestDB(t, database.name, dsn, database.typ)
+			now := common.GetTimestamp()
+			seedUser := func(username string, role int) *model.User {
+				user := &model.User{
+					Username:    username,
+					Password:    "placeholder",
+					DisplayName: username,
+					Role:        role,
+					Status:      common.UserStatusEnabled,
+					Group:       "default",
+					AuthVersion: 1,
+					AffCode:     username,
+				}
+				require.NoError(t, db.Create(user).Error)
+				return user
+			}
+			orgAdmin := seedUser("org-admin", common.RoleCommonUser)
+			teamAdmin := seedUser("team-admin", common.RoleCommonUser)
+			teamOwner := seedUser("team-owner", common.RoleCommonUser)
+			teamMember := seedUser("team-member", common.RoleCommonUser)
+			outsider := seedUser("outsider", common.RoleCommonUser)
+			globalAdmin := seedUser("global-admin", common.RoleAdminUser)
+
+			orgA := &model.Organization{Name: "Org A", TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+			orgB := &model.Organization{Name: "Org B", TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+			require.NoError(t, db.Create(orgA).Error)
+			require.NoError(t, db.Create(orgB).Error)
+			require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: orgA.Id, UserId: orgAdmin.Id, Role: model.OrganizationRoleAdmin, MaxBudget: -1, CreatedAt: now}).Error)
+
+			teamA := &model.Team{OrganizationId: orgA.Id, Name: "Team A", OwnerId: teamOwner.Id, TeamMemberBudget: -1, TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+			teamB := &model.Team{OrganizationId: orgB.Id, Name: "Team B", TeamMemberBudget: -1, TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+			require.NoError(t, db.Create(teamA).Error)
+			require.NoError(t, db.Create(teamB).Error)
+			require.NoError(t, db.Create(&model.TeamMember{TeamId: teamA.Id, UserId: teamAdmin.Id, Role: model.TeamRoleAdmin, MaxBudgetInTeam: -1, CreatedAt: now}).Error)
+			require.NoError(t, db.Create(&model.TeamMember{TeamId: teamA.Id, UserId: teamMember.Id, Role: model.TeamRoleUser, MaxBudgetInTeam: -1, CreatedAt: now}).Error)
+			projectA := &model.Project{TeamId: teamA.Id, Name: "Project A", TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+			require.NoError(t, db.Create(projectA).Error)
+
+			tokens := make([]*model.Token, 0, 12)
+			tokenIDs := make([]int, 0, 12)
+			seed := func(name string, userId, organizationId, teamId, projectId int) {
+				token := seedToken(t, db, userId, name, "raw-secret-"+name)
+				require.NoError(t, db.Model(token).Updates(map[string]any{
+					"organization_id": organizationId,
+					"team_id":         teamId,
+					"project_id":      projectId,
+				}).Error)
+				token.OrganizationId, token.TeamId, token.ProjectId = organizationId, teamId, projectId
+				tokens = append(tokens, token)
+				tokenIDs = append(tokenIDs, token.Id)
+			}
+			seed("personal-orgAdmin", orgAdmin.Id, 0, 0, 0)
+			seed("personal-teamAdmin", teamAdmin.Id, 0, 0, 0)
+			seed("personal-teamOwner", teamOwner.Id, 0, 0, 0)
+			seed("personal-teamMember", teamMember.Id, 0, 0, 0)
+			seed("personal-outsider", outsider.Id, 0, 0, 0)
+			seed("personal-globalAdmin", globalAdmin.Id, 0, 0, 0)
+			seed("sa-org-a", 0, orgA.Id, 0, 0)
+			seed("sa-org-b", 0, orgB.Id, 0, 0)
+			seed("sa-team-a", 0, 0, teamA.Id, 0)
+			seed("sa-project-a", 0, 0, teamA.Id, projectA.Id)
+			seed("sa-team-b", 0, 0, teamB.Id, 0)
+			// 缺少团队与组织归属的服务账号令牌不属于任何可管理范围。
+			seed("sa-orphan", 0, 0, 0, 0)
+
+			actors := map[string]*model.User{
+				"orgAdmin":    orgAdmin,
+				"teamAdmin":   teamAdmin,
+				"teamOwner":   teamOwner,
+				"teamMember":  teamMember,
+				"outsider":    outsider,
+				"globalAdmin": globalAdmin,
+			}
+			for _, tc := range actorCases {
+				t.Run(tc.name, func(t *testing.T) {
+					actor := actors[tc.actor]
+					require.NotNil(t, actor)
+					want := slices.Clone(tc.wantListed)
+					slices.Sort(want)
+
+					t.Run("list", func(t *testing.T) {
+						ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=100", nil, actor.Id)
+						GetAllTokens(ctx)
+						response := decodeAPIResponse(t, recorder)
+						require.True(t, response.Success, response.Message)
+						var page tokenPageResponse
+						require.NoError(t, common.Unmarshal(response.Data, &page))
+						got := make([]string, 0, len(page.Items))
+						for _, item := range page.Items {
+							got = append(got, item.Name)
+						}
+						slices.Sort(got)
+						assert.Equal(t, want, got)
+						assert.Equal(t, len(want), page.Total)
+						for _, token := range tokens {
+							assert.NotContains(t, recorder.Body.String(), token.Key)
+						}
+					})
+
+					t.Run("search", func(t *testing.T) {
+						ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/search?keyword=%25sa-%25&p=1&size=100", nil, actor.Id)
+						SearchTokens(ctx)
+						response := decodeAPIResponse(t, recorder)
+						require.True(t, response.Success, response.Message)
+						var page tokenPageResponse
+						require.NoError(t, common.Unmarshal(response.Data, &page))
+						got := make([]string, 0, len(page.Items))
+						for _, item := range page.Items {
+							got = append(got, item.Name)
+						}
+						slices.Sort(got)
+						wantSearch := make([]string, 0)
+						for _, name := range want {
+							if strings.HasPrefix(name, "sa-") {
+								wantSearch = append(wantSearch, name)
+							}
+						}
+						assert.Equal(t, wantSearch, got)
+						assert.Equal(t, len(wantSearch), page.Total)
+					})
+
+					batch := TokenBatch{Ids: tokenIDs}
+					t.Run("batch keys", func(t *testing.T) {
+						ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/batch/keys", batch, actor.Id)
+						GetTokenKeysBatch(ctx)
+						response := decodeAPIResponse(t, recorder)
+						require.True(t, response.Success, response.Message)
+						var payload struct {
+							Keys map[string]string `json:"keys"`
+						}
+						require.NoError(t, common.Unmarshal(response.Data, &payload))
+						got := make(map[int]string, len(payload.Keys))
+						for id, key := range payload.Keys {
+							tokenID, err := strconv.Atoi(id)
+							require.NoError(t, err)
+							got[tokenID] = key
+						}
+						wantKeys := make(map[int]string)
+						for _, token := range tokens {
+							if slices.Contains(want, token.Name) {
+								wantKeys[token.Id] = token.Key
+							}
+						}
+						assert.Equal(t, wantKeys, got)
+					})
+
+					t.Run("batch delete", func(t *testing.T) {
+						ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/batch", batch, actor.Id)
+						DeleteTokenBatch(ctx)
+						response := decodeAPIResponse(t, recorder)
+						require.True(t, response.Success, response.Message)
+						var deletedCount int
+						require.NoError(t, common.Unmarshal(response.Data, &deletedCount))
+						assert.Equal(t, len(want), deletedCount)
+						for _, token := range tokens {
+							var stored model.Token
+							require.NoError(t, db.Unscoped().Where("id = ?", token.Id).First(&stored).Error)
+							assert.Equal(t, slices.Contains(want, token.Name), stored.DeletedAt.Valid, token.Name)
+						}
+						// 恢复软删除，后续角色复用同一测试库。
+						require.NoError(t, db.Unscoped().Model(&model.Token{}).
+							Where("deleted_at IS NOT NULL").
+							Update("deleted_at", nil).Error)
+					})
+				})
+			}
+		})
+	}
+}
+
 func TestGetTokenMasksKeyInResponse(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "detail-token", "qrst1234uvwx5678")
@@ -736,7 +1002,9 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 				db, _ := newAuditTestDatabase(t, database.name, dsn)
 				model.DB = db
 				common.SetDatabaseTypes(database.typ, database.typ)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}))
+				migrateTokenControllerTenantTables(t, db)
+				require.NoError(t, db.AutoMigrate(&model.Option{}, &model.UserSession{}, &model.Token{}))
+				require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 				// Initialize production column quoting as well as the existing audit table.
 				require.NoError(t, model.InitLogDB())
 				if separateLog {

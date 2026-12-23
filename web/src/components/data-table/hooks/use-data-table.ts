@@ -396,7 +396,10 @@ export function useDataTable<TData>(options: UseDataTableOptions<TData>) {
     enableSorting: resolvedEnableSorting,
     getRowId: options.getRowId,
     getSubRows: options.getSubRows,
-    globalFilterFn: options.globalFilterFn,
+    // 未显式指定时不要覆盖 TanStack 的默认值 'auto'，否则客户端全局过滤会静默失效。
+    ...(options.globalFilterFn !== undefined
+      ? { globalFilterFn: options.globalFilterFn }
+      : {}),
     autoResetPageIndex: options.autoResetPageIndex,
     manualFiltering,
     manualPagination,

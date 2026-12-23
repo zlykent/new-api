@@ -198,6 +198,9 @@ type SubscriptionPlan struct {
 	QuotaResetPeriod        string `json:"quota_reset_period" gorm:"type:varchar(16);default:'never'"`
 	QuotaResetCustomSeconds int64  `json:"quota_reset_custom_seconds" gorm:"type:bigint;default:0"`
 
+	// ResourceScope 描述订阅计划的归属：公共、组织、团队或项目。
+	ResourceScope
+
 	CreatedAt int64 `json:"created_at" gorm:"bigint"`
 	UpdatedAt int64 `json:"updated_at" gorm:"bigint"`
 }
@@ -504,6 +507,10 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if userId <= 0 {
 		return nil, errors.New("invalid user id")
 	}
+	// 受限归属的订阅计划仅归属范围内的用户可购买；管理员绑定（source=admin）由全局管理员发起，不校验用户归属。
+	if source != "admin" && !userInResourceScopeWithDB(tx, userId, plan.OwnerScope, plan.OwnerId) {
+		return nil, common.NewMessage("Subscription plan is not available")
+	}
 	if plan.MaxPurchasePerUser > 0 {
 		var count int64
 		if err := tx.Model(&UserSubscription{}).
@@ -785,6 +792,10 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		}
 		if !plan.Enabled {
 			return common.NewMessage("Subscription plan is not enabled")
+		}
+		// 余额购买不属于管理员绑定，同样要求用户处于计划归属范围内。
+		if !userInResourceScopeWithDB(tx, userId, plan.OwnerScope, plan.OwnerId) {
+			return common.NewMessage("Subscription plan is not available")
 		}
 		if plan.PriceAmount < 0 {
 			return common.NewMessage("Price cannot be negative")

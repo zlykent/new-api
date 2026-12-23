@@ -828,6 +828,13 @@ func updateAllChannelsBalance(ctx context.Context, report func(processed, total 
 // and answers at once with its task id. When one is already queued or
 // running, it answers with that one, and started is false.
 func UpdateAllChannelsBalance(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeChannelBalance, nil)
 	if err != nil {
 		common.ApiError(c, err)
@@ -846,6 +853,13 @@ func UpdateAllChannelsBalance(c *gin.Context) {
 // channels it has queried of how many, and its failure. It reads no other
 // kind of system task.
 func GetChannelBalanceTask(c *gin.Context) {
+	membership, ok := loadRequestTenantScope(c)
+	if !ok {
+		return
+	}
+	if !requireGlobalTenantScope(c, membership) {
+		return
+	}
 	task, err := model.GetSystemTaskByTaskID(c.Param("task_id"))
 	if err != nil {
 		common.ApiError(c, err)

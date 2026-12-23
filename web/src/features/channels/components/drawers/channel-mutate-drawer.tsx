@@ -110,6 +110,12 @@ import { SecureVerificationDialog } from '@/features/auth/secure-verification'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
+import { ResourceScopeField } from '@/features/tenants/components/resource-scope-field'
+import { isResourceScopeOwnerMissing } from '@/features/tenants/lib/resource-scope'
+import {
+  useApplyDefaultResourceScope,
+  useDefaultResourceScope,
+} from '@/features/tenants/lib/resource-scope-options'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useHiddenClickUnlock } from '@/hooks/use-hidden-click-unlock'
 import {
@@ -642,6 +648,18 @@ export function ChannelMutateDrawer({
 
   // Watch values once for conditional fields and configuration indicators.
   const formValues = form.watch()
+  const ownerScope = formValues.owner_scope
+  const defaultScope = useDefaultResourceScope()
+  // 新建渠道时应用非全局管理员可用的默认归属范围，选定服务商后再写入。
+  useApplyDefaultResourceScope({
+    active: open && !isEditing && !showProviderPicker,
+    defaultScope,
+    scope: ownerScope,
+    onApply: (nextScope) => {
+      form.setValue('owner_scope', nextScope, { shouldDirty: false })
+      form.setValue('owner_id', 0, { shouldDirty: false })
+    },
+  })
   const multiKeyMode = formValues.multi_key_mode
   const multiKeyType = formValues.multi_key_type
   const keyMode = formValues.key_mode
@@ -1747,6 +1765,10 @@ export function ChannelMutateDrawer({
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
       if (isEditing && !channelData?.data) return
+      if (isResourceScopeOwnerMissing(data.owner_scope, data.owner_id)) {
+        toast.error(t('Resource scope owner is required'))
+        return
+      }
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       // Validate key is required when creating
       if (!isEditing && !pluginLogin && !data.key?.trim()) {
@@ -2769,6 +2791,23 @@ export function ChannelMutateDrawer({
                 <FormMessage />
               </FormItem>
             )}
+          />
+          <ResourceScopeField
+            scope={ownerScope}
+            ownerId={formValues.owner_id}
+            onScopeChange={(nextScope) =>
+              form.setValue('owner_scope', nextScope, {
+                shouldDirty: true,
+                shouldValidate: true,
+              })
+            }
+            onOwnerIdChange={(nextOwnerId) =>
+              form.setValue('owner_id', nextOwnerId, {
+                shouldDirty: true,
+                shouldValidate: true,
+              })
+            }
+            idPrefix='channel-scope'
           />
         </div>
 

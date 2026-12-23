@@ -23,6 +23,9 @@ import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
 import { Checkbox } from '@/components/ui/checkbox'
+import { getOrganizations, getProjects, getTeams } from '@/features/tenants/api'
+import { fetchAllPages } from '@/features/tenants/lib/fetch-all-pages'
+import { getTenantDisplayName } from '@/features/tenants/lib/tenant-display'
 import { useMediaQuery } from '@/hooks'
 import { toIntlLocale } from '@/i18n/languages'
 import { getUserGroups } from '@/lib/api'
@@ -73,6 +76,75 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
   const { meta: currency } = getCurrencyDisplay()
   const quotaUnit = currency.kind === 'tokens' ? t('Tokens') : currency.symbol
   const groupRatios = useGroupRatios()
+  const { data: organizationsData } = useQuery({
+    queryKey: ['tenant-organizations'],
+    queryFn: async () =>
+      requireServerSuccess(
+        await fetchAllPages((p) => getOrganizations({ page_size: 100, p }))
+      ),
+    staleTime: 0,
+  })
+  const { data: teamsData } = useQuery({
+    queryKey: ['tenant-teams'],
+    queryFn: async () =>
+      requireServerSuccess(
+        await fetchAllPages((p) => getTeams({ page_size: 100, p }))
+      ),
+    staleTime: 0,
+  })
+  const { data: projectsData } = useQuery({
+    queryKey: ['tenant-projects'],
+    queryFn: async () =>
+      requireServerSuccess(
+        await fetchAllPages((p) => getProjects({ page_size: 100, p }))
+      ),
+    staleTime: 0,
+  })
+  const teamNames = useMemo(() => {
+    const names = new Map<number, string>()
+    const items = teamsData?.data?.items
+    if (Array.isArray(items)) {
+      for (const team of items) {
+        names.set(team.id, getTenantDisplayName(team))
+      }
+    }
+    return names
+  }, [teamsData])
+  const organizationNames = useMemo(() => {
+    const names = new Map<number, string>()
+    const items = organizationsData?.data?.items
+    if (Array.isArray(items)) {
+      for (const organization of items) {
+        names.set(organization.id, getTenantDisplayName(organization))
+      }
+    }
+    return names
+  }, [organizationsData])
+  const teamOrganizations = useMemo(() => {
+    const organizations = new Map<number, { id: number; name: string }>()
+    const items = teamsData?.data?.items
+    if (Array.isArray(items)) {
+      for (const team of items) {
+        if (team.organization_id > 0) {
+          organizations.set(team.id, {
+            id: team.organization_id,
+            name: team.organization_name?.trim() ?? '',
+          })
+        }
+      }
+    }
+    return organizations
+  }, [teamsData])
+  const projectNames = useMemo(() => {
+    const names = new Map<number, string>()
+    const items = projectsData?.data?.items
+    if (Array.isArray(items)) {
+      for (const project of items) {
+        names.set(project.id, getTenantDisplayName(project))
+      }
+    }
+    return names
+  }, [projectsData])
   const shouldReduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const justNowLabel = t('Just now')
@@ -167,6 +239,64 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         meta: { mobileHidden: true },
       },
       {
+        id: 'ownership',
+        header: t('Ownership'),
+        cell: ({ row }) => {
+          const apiKey = row.original
+          const organizationId = apiKey.organization_id ?? 0
+          const teamId = apiKey.team_id ?? 0
+          const projectId = apiKey.project_id ?? 0
+          if (
+            organizationId <= 0 &&
+            teamId <= 0 &&
+            projectId <= 0 &&
+            !apiKey.is_service_account
+          ) {
+            return <span className='text-sm'>{t('Personal')}</span>
+          }
+          let organization: { id: number; name: string } | undefined
+          if (teamId > 0) {
+            organization = teamOrganizations.get(teamId)
+          } else if (organizationId > 0) {
+            organization = {
+              id: organizationId,
+              name: organizationNames.get(organizationId) ?? '',
+            }
+          }
+          return (
+            <div className='flex flex-col gap-1 text-sm'>
+              {organization && (
+                <span className='text-muted-foreground truncate text-xs'>
+                  {organization.name ||
+                    t('Organization #{{id}}', { id: organization.id })}
+                </span>
+              )}
+              {teamId > 0 && (
+                <span className='truncate'>
+                  {teamNames.get(teamId) ?? t('Team #{{id}}', { id: teamId })}
+                </span>
+              )}
+              {projectId > 0 && (
+                <span className='text-muted-foreground truncate text-xs'>
+                  {projectNames.get(projectId) ??
+                    t('Project #{{id}}', { id: projectId })}
+                </span>
+              )}
+              {apiKey.is_service_account && (
+                <StatusBadge
+                  label={t('Service Account')}
+                  variant='info'
+                  copyable={false}
+                />
+              )}
+            </div>
+          )
+        },
+        enableSorting: false,
+        size: 200,
+        meta: { mobileHidden: true },
+      },
+      {
         id: 'model_limits',
         accessorKey: 'model_limits',
         header: t('Models'),
@@ -233,6 +363,18 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         meta: { pinned: 'right' as const },
       },
     ],
-    [t, quotaUnit, now, groupRatios, shouldReduceMotion, locale, justNowLabel]
+    [
+      t,
+      quotaUnit,
+      now,
+      groupRatios,
+      teamNames,
+      teamOrganizations,
+      organizationNames,
+      projectNames,
+      shouldReduceMotion,
+      locale,
+      justNowLabel,
+    ]
   )
 }

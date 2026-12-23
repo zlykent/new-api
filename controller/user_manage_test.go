@@ -724,3 +724,50 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 		})
 	}
 }
+
+// An existing username must surface as a clear message instead of the generic
+// database error produced by the unique constraint on users.username.
+func TestCreateUserRejectsExistingUsername(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		softDelete bool
+	}{
+		{name: "active user"},
+		{name: "soft-deleted user", softDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			existing := model.User{
+				Username: "taken-user", Password: "password123", Role: common.RoleCommonUser,
+				Status: common.UserStatusEnabled, AffCode: "taken-user-aff",
+			}
+			require.NoError(t, db.Create(&existing).Error)
+			if tc.softDelete {
+				require.NoError(t, db.Delete(&existing).Error)
+			}
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/user/", strings.NewReader(`{"username":"taken-user","password":"password123","role":1}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("id", 9999)
+			c.Set("role", common.RoleRootUser)
+			CreateUser(c)
+
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			var response struct {
+				Success    bool   `json:"success"`
+				Message    string `json:"message"`
+				MessageKey string `json:"message_key"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.False(t, response.Success)
+			assert.Equal(t, "Username already exists or has been deleted", response.MessageKey)
+			assert.Equal(t, "Username already exists or has been deleted", response.Message)
+
+			var count int64
+			require.NoError(t, db.Unscoped().Model(&model.User{}).Where("username = ?", "taken-user").Count(&count).Error)
+			assert.EqualValues(t, 1, count)
+		})
+	}
+}

@@ -541,7 +541,7 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
                     return {
                       value: model,
                       label: model,
-                      icon: provider
+                      icon: provider?.icon
                         ? getLobeIcon(provider.icon, 16)
                         : undefined,
                     }

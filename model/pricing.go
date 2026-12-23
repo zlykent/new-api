@@ -221,9 +221,9 @@ func updatePricing() {
 		common.SysLog(common.LogText("GetAllEnableAbilityWithChannels error: %v", err))
 		return
 	}
-	// 预加载模型元数据与供应商一次，避免循环查询
+	// 预加载模型元数据与供应商一次，避免循环查询；全局目录仅使用公共归属的模型元数据。
 	var allMeta []Model
-	_ = DB.Find(&allMeta).Error
+	_ = ApplyPublicResourceScope(DB.Model(&Model{})).Find(&allMeta).Error
 	names := make([]string, 0, len(enableAbilities))
 	for _, ability := range enableAbilities {
 		names = append(names, ability.Model)

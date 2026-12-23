@@ -40,6 +40,7 @@ const (
 	FilterTaskPluginEndpoint ChannelFilterKind = "task_plugin_endpoint"
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
 	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
+	FilterTenantScope        ChannelFilterKind = "tenant_scope"
 )
 
 type ChannelFilter struct {
@@ -51,6 +52,10 @@ type ChannelFilter struct {
 	// TaskPluginRelayOnly excludes endpoint candidates after an ordinary relay
 	// channel wins selection, so retries keep using the same protocol handler.
 	TaskPluginRelayOnly bool
+	// 租户归属过滤：渠道为公共渠道时恒通过，组织/团队/项目渠道只对相同归属的请求可见。
+	TenantOrganizationId int
+	TenantTeamId         int
+	TenantProjectId      int
 }
 
 type ChannelConstraints struct {

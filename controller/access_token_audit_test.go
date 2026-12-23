@@ -834,6 +834,13 @@ func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 		path := t.TempDir() + "/audit.db"
 		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 		require.NoError(t, err)
+		// 清理临时目录前先关闭连接，避免 Windows 上数据库文件仍被占用。
+		t.Cleanup(func() {
+			connection, err := db.DB()
+			if err == nil {
+				_ = connection.Close()
+			}
+		})
 		return db, path
 	}
 	require.NotEmpty(t, dsn)
@@ -1052,6 +1059,15 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 			for _, upgrade := range []bool{false, true} {
 				t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
 					db, isolatedDSN := newAuditTestDatabase(t, tc.name, dsn)
+					// InitDB 会打开独立连接并替换 model.DB，测试结束前关闭，避免 Windows 上无法删除临时数据库文件。
+					t.Cleanup(func() {
+						if model.DB == nil {
+							return
+						}
+						if connection, err := model.DB.DB(); err == nil {
+							_ = connection.Close()
+						}
+					})
 					t.Setenv("LOG_SQL_DSN", "")
 					if tc.name == "sqlite" {
 						common.SQLitePath = isolatedDSN
@@ -1074,7 +1090,13 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 						require.NoError(t, db.Create(&releasedAuditUser{Username: "released-owner", Password: "placeholder", AccessToken: &legacy, AffCode: "released-aff", Quota: 1234}).Error)
 						require.NoError(t, db.Create(&releasedAuditLog{UserId: 1, Type: model.LogTypeLogin, Content: "historical login", CreatedAt: 100, RequestId: "legacy-request"}).Error)
 					}
-					for range 2 {
+					for i := range 2 {
+						if i > 0 {
+							// 关闭上一轮 InitDB 打开的连接，避免 Windows 上无法删除临时数据库文件。
+							if connection, err := model.DB.DB(); err == nil {
+								_ = connection.Close()
+							}
+						}
 						require.NoError(t, model.InitDB())
 						require.NoError(t, model.InitLogDB())
 					}

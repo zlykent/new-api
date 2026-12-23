@@ -33,6 +33,7 @@ import {
   sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
 import { ErrorState } from '@/components/error-state'
+import { JsonCodeEditor } from '@/components/json-code-editor'
 import { JsonEditor } from '@/components/json-editor'
 import { LoadingState } from '@/components/loading-state'
 import { LobeIconField } from '@/components/lobe-icon-field'
@@ -64,6 +65,13 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
+import { ResourceScopeField } from '@/features/tenants/components/resource-scope-field'
+import {
+  isResourceScopeOwnerMissing,
+  normalizeResourceScope,
+  RESOURCE_SCOPE,
+} from '@/features/tenants/lib/resource-scope'
+import { useDefaultResourceScope } from '@/features/tenants/lib/resource-scope-options'
 import {
   requireServerSuccess,
   createServerError,
@@ -114,6 +122,7 @@ export function ModelMutateDrawer(props: {
   )
   const [closeConfirm, setCloseConfirm] = useState(false)
   const loadedKey = useRef('')
+  const defaultScope = useDefaultResourceScope()
   const form = useForm({
     resolver: zodResolver(modelFormSchema),
     defaultValues: MODEL_FORM_DEFAULT_VALUES,
@@ -167,17 +176,39 @@ export function ModelMutateDrawer(props: {
     const key = currentRow?.id
       ? `metadata:${currentRow.id}`
       : `channel:${currentRow?.model_name ?? ''}`
-    if (loadedKey.current === key || (isEditing && !modelQuery.data)) return
+    if (loadedKey.current === key || (isEditing && !modelQuery.data)) {
+      // 归属选项异步加载完成后，为新建模型补齐默认归属范围。
+      if (
+        !isEditing &&
+        loadedKey.current === key &&
+        defaultScope !== RESOURCE_SCOPE.PUBLIC &&
+        normalizeResourceScope(form.getValues('owner_scope')) ===
+          RESOURCE_SCOPE.PUBLIC
+      ) {
+        form.setValue('owner_scope', defaultScope, { shouldDirty: false })
+        form.setValue('owner_id', 0, { shouldDirty: false })
+      }
+      return
+    }
     form.reset(
       isEditing && modelQuery.data
         ? transformModelToFormDefaults(modelQuery.data)
         : {
             ...MODEL_FORM_DEFAULT_VALUES,
             model_name: currentRow?.model_name ?? '',
+            owner_scope: defaultScope,
+            owner_id: 0,
           }
     )
     loadedKey.current = key
-  }, [props.open, currentRow, isEditing, modelQuery.data, form])
+  }, [
+    props.open,
+    currentRow,
+    isEditing,
+    modelQuery.data,
+    form,
+    defaultScope,
+  ])
 
   const save = useMutation({
     meta: { errorToast: false },
@@ -301,9 +332,18 @@ export function ModelMutateDrawer(props: {
                 <Form {...form}>
                   <form
                     id='model-form'
-                    onSubmit={form.handleSubmit((values) =>
+                    onSubmit={form.handleSubmit((values) => {
+                      if (
+                        isResourceScopeOwnerMissing(
+                          values.owner_scope,
+                          values.owner_id
+                        )
+                      ) {
+                        toast.error(t('Resource scope owner is required'))
+                        return
+                      }
                       save.mutate(values)
-                    )}
+                    })}
                     className={sideDrawerFormClassName()}
                   >
                     {/* Basic Information */}
@@ -427,6 +467,24 @@ export function ModelMutateDrawer(props: {
                           </FormItem>
                         )}
                       />
+
+                      <ResourceScopeField
+                        scope={form.watch('owner_scope')}
+                        ownerId={form.watch('owner_id')}
+                        onScopeChange={(nextScope) =>
+                          form.setValue('owner_scope', nextScope, {
+                            shouldDirty: true,
+                            shouldValidate: true,
+                          })
+                        }
+                        onOwnerIdChange={(ownerId) =>
+                          form.setValue('owner_id', ownerId, {
+                            shouldDirty: true,
+                            shouldValidate: true,
+                          })
+                        }
+                        idPrefix='model-scope'
+                      />
                     </SideDrawerSection>
 
                     {/* Matching Configuration */}
@@ -521,6 +579,38 @@ export function ModelMutateDrawer(props: {
                             <FormDescription>
                               {t(
                                 'Define API endpoints for this model (JSON format)'
+                              )}
+                            </FormDescription>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </SideDrawerSection>
+
+                    {/* Model Information */}
+                    <SideDrawerSection>
+                      <h3 className='text-sm font-semibold'>
+                        {t('Model information')}
+                      </h3>
+
+                      <FormField
+                        control={form.control}
+                        name='model_info'
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>{t('Custom model info')}</FormLabel>
+                            <FormControl>
+                              <JsonCodeEditor
+                                value={field.value || ''}
+                                onChange={field.onChange}
+                                ariaLabel={t('Custom model info')}
+                                placeholder='{"key": "value"}'
+                                heightClassName='h-56 min-h-56 max-h-56'
+                              />
+                            </FormControl>
+                            <FormDescription>
+                              {t(
+                                'Custom metadata returned by the model info endpoints (/api/model/info and /v1/model/info). Organization, team, and project custom params override keys with the same name.'
                               )}
                             </FormDescription>
                             <FormMessage />

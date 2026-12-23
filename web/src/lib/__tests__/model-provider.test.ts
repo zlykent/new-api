@@ -63,6 +63,131 @@ describe('resolveModelProvider', () => {
     )
   })
 
+  it('maps expanded namespaces and aliases', () => {
+    expect(
+      resolveModelProvider('@cf/meta/llama-3.1-8b-instruct')
+    ).toMatchObject({ name: 'Cloudflare' })
+    expect(resolveModelProvider('pplx-70b-online')).toMatchObject({
+      name: 'Perplexity',
+    })
+    expect(resolveModelProvider('sonar')).toMatchObject({ name: 'Perplexity' })
+    expect(resolveModelProvider('gpt-neox-20b')).toMatchObject({
+      name: 'EleutherAI',
+    })
+    expect(resolveModelProvider('gpt4')).toMatchObject({ name: 'OpenAI' })
+    expect(resolveModelProvider('google/lyria-3')).toMatchObject({
+      name: 'Gemini',
+    })
+    expect(resolveModelProvider('kimi-k2')).toMatchObject({
+      name: 'Moonshot',
+    })
+    expect(resolveModelProvider('speech-02-hd')).toMatchObject({
+      name: 'MiniMax',
+    })
+    expect(resolveModelProvider('step3')).toMatchObject({ name: 'StepFun' })
+    expect(resolveModelProvider('bytedance/seed-1.6')).toMatchObject({
+      name: 'Doubao',
+    })
+    expect(resolveModelProvider('seed-2-0')).toMatchObject({ name: 'Doubao' })
+    expect(resolveModelProvider('z-ai/glm-4.6')).toMatchObject({
+      name: 'Zhipu',
+    })
+    expect(resolveModelProvider('qianfan/ernie-4.5')).toMatchObject({
+      name: 'Baidu',
+    })
+    expect(resolveModelProvider('lingyiwanwu/yi-large')).toMatchObject({
+      name: 'Yi',
+    })
+    expect(resolveModelProvider('xinghuo-v4')).toMatchObject({
+      name: 'iFlytek',
+    })
+    expect(resolveModelProvider('internvl2-8b')).toMatchObject({
+      name: 'InternLM',
+    })
+    expect(resolveModelProvider('devstral-small')).toMatchObject({
+      name: 'Mistral',
+    })
+    expect(resolveModelProvider('flux-schnell')).toMatchObject({
+      name: 'Black Forest Labs',
+    })
+    expect(resolveModelProvider('wizardlm-2-8x22b')).toMatchObject({
+      name: 'Microsoft',
+    })
+    expect(resolveModelProvider('sd3-medium')).toMatchObject({
+      name: 'Stability AI',
+    })
+    expect(resolveModelProvider('niji-6')).toMatchObject({
+      name: 'Midjourney',
+    })
+    expect(resolveModelProvider('dreamina-3.0')).toMatchObject({
+      name: 'Jimeng',
+    })
+    expect(resolveModelProvider('llama')).toMatchObject({ name: 'Meta' })
+  })
+
+  it('maps long-tail provider families', () => {
+    const families: [string, string, string][] = [
+      ['llava-1.5', 'LLaVA', 'LLaVA.Color'],
+      ['MiniCPM-V-2_6', 'OpenBMB', ''],
+      ['nomic-embed-text', 'Nomic', ''],
+      ['rwkv-6', 'RWKV', 'Rwkv.Color'],
+      ['dbrx-instruct', 'Databricks', 'Dbrx.Color'],
+      ['kolors-1.0', 'Kolors', 'Kolors.Color'],
+      ['ray-2', 'Luma', 'Luma.Color'],
+      ['gen4_turbo', 'Runway', 'Runway'],
+      ['pika-2.2', 'Pika', 'Pika'],
+      ['ideogram-v2', 'Ideogram', 'Ideogram'],
+      ['recraft-v3', 'Recraft', 'Recraft'],
+      ['eleven_multilingual_v2', 'ElevenLabs', 'ElevenLabs'],
+      ['udio-130', 'Udio', 'Udio.Color'],
+      ['fish-speech-1.5', 'Fish Audio', 'FishAudio'],
+      ['voyage-3', 'Voyage', 'Voyage.Color'],
+      ['Ling-flash-2.0', 'Ant Group', 'AntGroup.Color'],
+      ['longcat-flash', 'LongCat', 'LongCat.Color'],
+      ['SenseNova-V6', 'SenseNova', 'SenseNova.Color'],
+      ['skywork-13b', 'Skywork', 'Skywork.Color'],
+      ['tiangong-2', 'Tiangong', 'Tiangong.Color'],
+      ['pangu-7b', 'Huawei', 'Huawei.Color'],
+      ['granite-3.1-8b-instruct', 'IBM', 'IBM'],
+      ['exaone-4.0', 'LG', 'LG.Color'],
+      ['solar-mini', 'Upstage', 'Upstage.Color'],
+      ['arcee/afm-4.5b', 'Arcee', 'Arcee.Color'],
+      ['falcon3-7b', 'TII', 'TII.Color'],
+      ['pharia-1-llm-7b', 'Aleph Alpha', 'AlephAlpha'],
+      ['inflection-3-productivity', 'Inflection', 'Inflection'],
+      ['lfm-2.5-1.2b', 'Liquid', 'Liquid'],
+      ['reka-flash', 'Reka', 'Reka'],
+      ['sakana/fugu', 'Sakana', 'Sakana.Color'],
+      ['allenai/OLMo-2-7B', 'Ai2', 'Ai2.Color'],
+      ['HuggingFaceTB/SmolLM2-1.7B', 'Hugging Face', 'HuggingFace.Color'],
+      ['arctic-embed-m', 'Snowflake', 'Snowflake.Color'],
+      ['ltx-video-13b', 'Lightricks', 'Lightricks'],
+    ]
+    for (const [model, name, icon] of families) {
+      expect(resolveModelProvider(model)).toMatchObject({ name, icon })
+    }
+  })
+
+  it('avoids over-matching similar substrings', () => {
+    expect(resolveModelProvider('udio/v1')).toMatchObject({ name: 'Udio' })
+    expect(resolveModelProvider('audio-model')).toBeNull()
+    expect(resolveModelProvider('dreamstudio-v1')).toBeNull()
+    expect(resolveModelProvider('eureka-model')).toBeNull()
+    expect(resolveModelProvider('economic-model')).toBeNull()
+  })
+
+  it('falls back to the vendor namespace for unknown providers', () => {
+    expect(resolveModelProvider('Acme/custom-model')).toEqual({
+      name: 'Acme',
+      icon: '',
+    })
+    expect(resolveModelProvider('unknownvendor/qwen3')).toMatchObject({
+      name: 'Qwen',
+    })
+    expect(resolveModelProvider('/custom-model')).toBeNull()
+    expect(resolveModelProvider('custom-model')).toBeNull()
+  })
+
   it('returns null for unknown models', () => {
     expect(resolveModelProvider('totally-unknown-model')).toBeNull()
   })
