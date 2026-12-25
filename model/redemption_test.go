@@ -141,9 +141,9 @@ func TestRedeemCreditsQuotaExactlyOnce(t *testing.T) {
 	assert.Equal(t, common.RedemptionCodeStatusUsed, redemption.Status)
 	assert.Equal(t, userId, redemption.UsedUserId)
 
-	// Redeeming the same code again must fail and must not credit quota.
+	// 再次兑换同一兑换码时返回已使用错误，且不能重复入账。
 	_, err = Redeem(key, userId)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrRedeemAlreadyUsed)
 	require.NoError(t, DB.First(&user, "id = ?", userId).Error)
 	assert.Equal(t, 500, user.Quota)
 }

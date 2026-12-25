@@ -180,6 +180,15 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 			result[key] = value
 		}
 	}
+	return effectiveModelPricingFromConfig(name, result)
+}
+
+// effectiveModelPricingFromConfig 将一份已存配置展开为生效定价。
+// 租户级定价传入独立存储的配置，因此不会继承公共模型的价格条目。
+func effectiveModelPricingFromConfig(name string, configured PricingValues) PricingValues {
+	result := make(PricingValues, len(configured))
+	maps.Copy(result, configured)
+
 	mode, _ := result["billing_setting.billing_mode"].(string)
 	if mode == "" {
 		_, hasPrice := result["ModelPrice"]
@@ -276,60 +285,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 	generation := jsplugin.DefaultRegistry.Generation()
 	for _, name := range names {
 		configured := modelPricingValues(values, name)
-		entry := ModelPricingEntry{ModelName: name, Version: ModelPricingVersion(configured), Configured: configured,
-			ModelPricingDescription: ModelPricingDescription{Effective: effectiveModelPricing(values, name)}}
-		entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
-		entry.BillingDetails = ResolveLegacyBillingDetails(name, entry.Effective, configured)
-		if plugin, ok := generation.GetByModel(name); ok {
-			entry.UsageSchema, _ = plugin.Meta.UsageForModel(name)
-		} else if target, ok := ResolveTaskModelAlias(generation, name); ok {
-			if plugin, ok := generation.Get(target.PluginKey); ok {
-				entry.UsageSchema, _ = plugin.Meta.UsageForModel(target.Declared)
-			}
-		}
-		plugins := generation.PluginsByModel(name)
-		configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
-		if len(plugins) > 0 || len(configuredVariants) > 0 {
-			keys := make(map[string]bool, len(plugins)+len(configuredVariants))
-			for _, plugin := range plugins {
-				keys[plugin.Meta.Key] = true
-			}
-			for key := range configuredVariants {
-				keys[key] = true
-			}
-			for _, key := range slices.Sorted(maps.Keys(keys)) {
-				configuredValue, overridden := configuredVariants[key]
-				configuredExpr, _ := configuredValue.(string)
-				plugin, exists := generation.Get(key)
-				if !exists || !slices.Contains(plugin.Meta.Models, name) {
-					variant := ModelPricingPluginVariant{
-						PluginKey: key, PluginName: key, Configured: configuredExpr,
-						UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
-					}
-					if exists {
-						variant.PluginName, variant.Icon = plugin.Meta.Name, plugin.Meta.Icon
-					}
-					entry.PluginVariants = append(entry.PluginVariants, variant)
-					continue
-				}
-				schema, examples := plugin.Meta.UsageForModel(name)
-				if schema == nil {
-					schema = map[string]jsplugin.UsageFieldSchema{}
-				}
-				expression := configuredExpr
-				if !overridden && entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
-					expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
-				}
-				relaysModel := plugin.Meta.RelaysModel(name)
-				entry.PluginVariants = append(entry.PluginVariants, ModelPricingPluginVariant{
-					PluginKey: plugin.Meta.Key, PluginName: plugin.Meta.Name, Icon: plugin.Meta.Icon,
-					UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
-					Compatible: billing_setting.TaskExprCompatible(expression, schema) && billing_setting.TaskPriceExpr(expression, overridden, relaysModel),
-					Relay:      relaysModel,
-				})
-			}
-		}
-		result.Entries = append(result.Entries, entry)
+		result.Entries = append(result.Entries, buildModelPricingEntry(generation, name, configured, effectiveModelPricing(values, name)))
 	}
 	// Preserve the existing settings editor's full-map interface. Built-in
 	// expressions are display defaults only; per-model writes do not persist them.
@@ -353,6 +309,64 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		result.Options[key] = string(encoded)
 	}
 	return result, nil
+}
+
+// buildModelPricingEntry 组装单个模型的定价描述（快照与展示共用）。
+func buildModelPricingEntry(generation *jsplugin.RoutingGeneration, name string, configured, effective PricingValues) ModelPricingEntry {
+	entry := ModelPricingEntry{ModelName: name, Version: ModelPricingVersion(configured), Configured: configured,
+		ModelPricingDescription: ModelPricingDescription{Effective: effective}}
+	entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
+	entry.BillingDetails = ResolveLegacyBillingDetails(name, entry.Effective, configured)
+	if plugin, ok := generation.GetByModel(name); ok {
+		entry.UsageSchema, _ = plugin.Meta.UsageForModel(name)
+	} else if target, ok := ResolveTaskModelAlias(generation, name); ok {
+		if plugin, ok := generation.Get(target.PluginKey); ok {
+			entry.UsageSchema, _ = plugin.Meta.UsageForModel(target.Declared)
+		}
+	}
+	plugins := generation.PluginsByModel(name)
+	configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
+	if len(plugins) > 0 || len(configuredVariants) > 0 {
+		keys := make(map[string]bool, len(plugins)+len(configuredVariants))
+		for _, plugin := range plugins {
+			keys[plugin.Meta.Key] = true
+		}
+		for key := range configuredVariants {
+			keys[key] = true
+		}
+		for _, key := range slices.Sorted(maps.Keys(keys)) {
+			configuredValue, overridden := configuredVariants[key]
+			configuredExpr, _ := configuredValue.(string)
+			plugin, exists := generation.Get(key)
+			if !exists || !slices.Contains(plugin.Meta.Models, name) {
+				variant := ModelPricingPluginVariant{
+					PluginKey: key, PluginName: key, Configured: configuredExpr,
+					UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
+				}
+				if exists {
+					variant.PluginName, variant.Icon = plugin.Meta.Name, plugin.Meta.Icon
+				}
+				entry.PluginVariants = append(entry.PluginVariants, variant)
+				continue
+			}
+			schema, examples := plugin.Meta.UsageForModel(name)
+			if schema == nil {
+				schema = map[string]jsplugin.UsageFieldSchema{}
+			}
+			expression := configuredExpr
+			if !overridden && entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
+				expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
+			}
+			relaysModel := plugin.Meta.RelaysModel(name)
+			entry.PluginVariants = append(entry.PluginVariants, ModelPricingPluginVariant{
+				PluginKey: plugin.Meta.Key, PluginName: plugin.Meta.Name, Icon: plugin.Meta.Icon,
+				UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
+				Compatible: billing_setting.TaskExprCompatible(expression, schema) && billing_setting.TaskPriceExpr(expression, overridden, relaysModel),
+				Relay:      relaysModel,
+			})
+		}
+	}
+	return entry
 }
 
 // Reasons a plugin provider cannot charge a task model with the saved prices.

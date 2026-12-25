@@ -59,6 +59,7 @@ export interface TenantPolicy {
   model_tpm_limits: ModelLimitMap
   custom_params: JSONObject
   model_custom_params: JSONObject
+  own_model_custom_params: JSONObject
   remark: string
 }
 
@@ -96,6 +97,24 @@ export interface OrganizationMember {
 
 export interface OrganizationMemberResponse extends OrganizationMember {
   user?: TenantUserBrief
+}
+
+export interface OrganizationInvitation {
+  id: number
+  organization_id: number
+  token: string
+  max_uses: number
+  used_count: number
+  expires_at: number
+  revoked_at: number
+  created_by: number
+  created_at: number
+  updated_at: number
+}
+
+export interface OrganizationInvitationPayload {
+  max_uses: number
+  expires_in_minutes: number
 }
 
 export interface Team extends TenantPolicy {
@@ -227,26 +246,36 @@ export type TenantQuotaTargetType =
 
 export interface TenantQuotaGrant {
   id: number
-  kind: 'topup' | 'allocation' | string
+  kind: 'topup' | 'allocation' | 'reclaim' | string
   source_type: string
   source_id: number
   target_type: TenantQuotaTargetType | string
   target_id: number
   amount: number
-  reclaimed: number
   created_by: number
   created_at: number
   remark: string
-  remaining: number
+}
+
+export interface TenantQuotaAllocatedTarget {
+  target_type: TenantQuotaTargetType | string
+  target_id: number
+  allocated: number
+  reclaimed: number
+  net: number
+  grants: TenantQuotaGrant[]
 }
 
 export interface TenantQuotaSummary {
   target_type: TenantQuotaAccountType | string
   target_id: number
+  max_budget: number
+  unlimited: boolean
+  total_quota: number
   quota: number
   quota_out: number
   grants: TenantQuotaGrant[]
-  out_grants: TenantQuotaGrant[]
+  allocated_targets: TenantQuotaAllocatedTarget[]
 }
 
 export interface TenantQuotaMutationResult {
@@ -268,7 +297,8 @@ export interface TenantQuotaAllocatePayload {
 }
 
 export interface TenantQuotaReclaimPayload {
-  grant_id: number
+  target_type: string
+  target_id: number
   amount: number
   remark?: string
 }
@@ -284,6 +314,7 @@ export interface TenantPolicyPayload {
   model_tpm_limits?: ModelLimitMap
   custom_params?: JSONObject
   model_custom_params?: JSONObject
+  own_model_custom_params?: JSONObject
   remark?: string
 }
 

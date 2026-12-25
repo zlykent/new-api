@@ -51,6 +51,7 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/passkey/login/begin",
 	"POST /api/user/passkey/login/finish",
 	"GET /api/oauth/wechat",
+	"GET /api/invitation/:token",
 	"GET /api/oauth/telegram/login",
 	"GET /api/oauth/telegram/bind/:flow_token",
 
@@ -177,6 +178,66 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 			engine.ServeHTTP(recorder, req)
 			assert.Equal(t, tc.want, recorder.Code)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+		})
+	}
+}
+
+func TestTenantManagerCanReadSharedVendorAndPrefillGroupData(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.UserAccessToken{}, &model.AuditLog{}, &model.Vendor{}, &model.Model{},
+		&model.PrefillGroup{}, &model.OrganizationMember{}, &model.Team{}, &model.TeamMember{},
+		&model.Project{}, &model.ProjectMember{},
+	))
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	createUser := func(name string, role int, scopes ...string) (int, string) {
+		user := model.User{Username: name, AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled}
+		require.NoError(t, model.DB.Create(&user).Error)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := model.UserAccessToken{Name: name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+		require.NoError(t, token.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+		return user.Id, raw
+	}
+	request := func(method, path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	orgAdminID, orgAdminToken := createUser("vendor-org-admin", common.RoleCommonUser, "model:read", "model:write", "group:read", "group:write")
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: 1, UserId: orgAdminID, Role: model.OrganizationRoleAdmin}).Error)
+	memberID, memberToken := createUser("vendor-org-member", common.RoleCommonUser, "model:read", "group:read")
+	require.NoError(t, model.DB.Create(&model.OrganizationMember{OrganizationId: 1, UserId: memberID, Role: model.OrganizationRoleMember}).Error)
+	_, adminToken := createUser("vendor-global-admin", common.RoleAdminUser, "model:read", "model:write", "group:read", "group:write")
+
+	for _, tc := range []struct {
+		name, method, path, token string
+		want                      int
+	}{
+		{"org admin reads vendors", http.MethodGet, "/api/vendors/", orgAdminToken, http.StatusOK},
+		{"org admin searches vendors", http.MethodGet, "/api/vendors/search", orgAdminToken, http.StatusOK},
+		{"org admin writes vendors", http.MethodPost, "/api/vendors/", orgAdminToken, http.StatusForbidden},
+		{"org admin previews vendor operations", http.MethodPost, "/api/vendors/operations/preview", orgAdminToken, http.StatusForbidden},
+		{"org admin reads prefill groups", http.MethodGet, "/api/prefill_group/", orgAdminToken, http.StatusOK},
+		{"org admin writes prefill groups", http.MethodPost, "/api/prefill_group/", orgAdminToken, http.StatusForbidden},
+		{"org member reads vendors", http.MethodGet, "/api/vendors/", memberToken, http.StatusForbidden},
+		{"org member reads prefill groups", http.MethodGet, "/api/prefill_group/", memberToken, http.StatusForbidden},
+		{"global admin reads vendors", http.MethodGet, "/api/vendors/", adminToken, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := request(tc.method, tc.path, tc.token)
+			assert.Equal(t, tc.want, response.Code, response.Body.String())
+			if tc.want == http.StatusForbidden {
+				assert.Contains(t, response.Body.String(), "AUTH_INSUFFICIENT_PRIVILEGE")
+			}
 		})
 	}
 }

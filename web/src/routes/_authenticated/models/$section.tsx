@@ -25,6 +25,7 @@ import {
   MODELS_DEFAULT_SECTION,
 } from '@/features/models/section-registry'
 import { canAccessTenantResources } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 const modelsSearchSchema = z.object({
@@ -60,6 +61,15 @@ export const Route = createFileRoute('/_authenticated/models/$section')({
 
     const validSections = MODELS_SECTION_IDS as unknown as string[]
     if (!validSections.includes(params.section)) {
+      throw redirect({
+        to: '/models/$section',
+        params: { section: MODELS_DEFAULT_SECTION },
+      })
+    }
+
+    // 供应商与部署属于全局管理范围，非全局管理员仅可访问模型元数据页。
+    const isGlobalAdmin = (auth.user?.role ?? 0) >= ROLE.ADMIN
+    if (!isGlobalAdmin && params.section !== MODELS_DEFAULT_SECTION) {
       throw redirect({
         to: '/models/$section',
         params: { section: MODELS_DEFAULT_SECTION },

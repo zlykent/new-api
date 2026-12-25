@@ -81,22 +81,25 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         <TooltipContent>{t('Edit')}</TooltipContent>
       </Tooltip>
 
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              disabled={!complianceConfirmed || !canManage}
-              onClick={handleResetSubscriptions}
-              aria-label={t('Reset subscription quota')}
-            />
-          }
-        >
-          <RotateCcw />
-        </TooltipTrigger>
-        <TooltipContent>{t('Reset subscription quota')}</TooltipContent>
-      </Tooltip>
+      {/* 重置套餐订阅额度接口仅全局管理员可调用，组织管理员不展示该按钮 */}
+      {isAdmin ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                disabled={!complianceConfirmed || !canManage}
+                onClick={handleResetSubscriptions}
+                aria-label={t('Reset subscription quota')}
+              />
+            }
+          >
+            <RotateCcw />
+          </TooltipTrigger>
+          <TooltipContent>{t('Reset subscription quota')}</TooltipContent>
+        </Tooltip>
+      ) : null}
 
       <Tooltip>
         <TooltipTrigger

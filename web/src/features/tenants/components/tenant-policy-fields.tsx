@@ -107,7 +107,7 @@ export function TenantPolicyFields(props: TenantPolicyFieldsProps) {
                   </FormLabel>
                   <FormDescription className='text-xs'>
                     {t(
-                      'When disabled, API requests stop once the budget is fully spent.'
+                      'Unlimited levels can allocate and consume quota without a top-up.'
                     )}
                   </FormDescription>
                 </div>
@@ -147,7 +147,9 @@ export function TenantPolicyFields(props: TenantPolicyFieldsProps) {
                     />
                   </FormControl>
                   <FormDescription>
-                    {t('Maximum spend allowed within the budget window.')}
+                    {t(
+                      'Budgets share the quota pool; system allocations and top-ups are recorded separately.'
+                    )}
                   </FormDescription>
                   <FormMessage />
                 </FormItem>

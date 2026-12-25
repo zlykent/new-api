@@ -23,21 +23,25 @@ type tenantQuotaAllocateRequest struct {
 }
 
 type tenantQuotaReclaimRequest struct {
-	GrantId int    `json:"grant_id"`
-	Amount  int64  `json:"amount"`
-	Remark  string `json:"remark"`
+	TargetType string `json:"target_type"`
+	TargetId   int    `json:"target_id"`
+	Amount     int64  `json:"amount"`
+	Remark     string `json:"remark"`
 }
 
 // tenantQuotaSummary reports an account's available pool together with both
 // sides of its grant ledger: quota received by the account and allocations
-// issued by it.
+// grouped by direct target.
 type tenantQuotaSummary struct {
-	TargetType string                    `json:"target_type"`
-	TargetId   int                       `json:"target_id"`
-	Quota      int64                     `json:"quota"`
-	QuotaOut   int64                     `json:"quota_out"`
-	Grants     []*model.TenantQuotaGrant `json:"grants"`
-	OutGrants  []*model.TenantQuotaGrant `json:"out_grants"`
+	TargetType       string                             `json:"target_type"`
+	TargetId         int                                `json:"target_id"`
+	MaxBudget        int64                              `json:"max_budget"`
+	Unlimited        bool                               `json:"unlimited"`
+	TotalQuota       int64                              `json:"total_quota"`
+	Quota            int64                              `json:"quota"`
+	QuotaOut         int64                              `json:"quota_out"`
+	Grants           []*model.TenantQuotaGrant          `json:"grants"`
+	AllocatedTargets []model.TenantQuotaAllocatedTarget `json:"allocated_targets"`
 }
 
 // respondTenantQuotaError maps model quota errors onto HTTP responses.
@@ -57,10 +61,6 @@ func respondTenantQuotaError(c *gin.Context, err error) {
 		respondTenantError(c, http.StatusBadRequest, "Quota can only be allocated within the current scope")
 	case errors.Is(err, model.ErrTenantQuotaInsufficient):
 		respondTenantError(c, http.StatusBadRequest, "Insufficient available quota")
-	case errors.Is(err, model.ErrTenantQuotaGrantNotFound):
-		respondTenantError(c, http.StatusNotFound, "Quota grant not found")
-	case errors.Is(err, model.ErrTenantQuotaReclaimNotAllowed):
-		respondTenantError(c, http.StatusBadRequest, "Only allocated quota can be reclaimed")
 	case errors.Is(err, model.ErrTenantQuotaReclaimExceedsLimit):
 		respondTenantError(c, http.StatusBadRequest, "Reclaim amount exceeds the remaining allocated quota")
 	default:
@@ -170,7 +170,16 @@ func reclaimTenantQuota(c *gin.Context, sourceType string, sourceId int) {
 		common.ApiError(c, err)
 		return
 	}
-	grant, err := model.ReclaimTenantQuota(sourceType, sourceId, request.GrantId, request.Amount, c.GetInt("id"), request.Remark)
+	request.TargetType = strings.TrimSpace(request.TargetType)
+	if !tenantQuotaTargetAllowed(sourceType, request.TargetType) {
+		respondTenantError(c, http.StatusBadRequest, "Invalid quota target type")
+		return
+	}
+	if request.TargetId <= 0 {
+		respondTenantError(c, http.StatusBadRequest, "Invalid parameters")
+		return
+	}
+	grant, err := model.ReclaimTenantQuota(sourceType, sourceId, request.TargetType, request.TargetId, request.Amount, c.GetInt("id"), request.Remark)
 	if err != nil {
 		respondTenantQuotaError(c, err)
 		return
@@ -180,11 +189,11 @@ func reclaimTenantQuota(c *gin.Context, sourceType string, sourceId int) {
 		"source_id":   sourceId,
 		"target_type": grant.TargetType,
 		"target_id":   grant.TargetId,
-		"amount":      request.Amount,
+		"amount":      grant.Amount,
 		"grant_id":    grant.Id,
 	}
-	if remark := strings.TrimSpace(request.Remark); remark != "" {
-		params["remark"] = remark
+	if grant.Remark != "" {
+		params["remark"] = grant.Remark
 	}
 	recordManageAudit(c, "tenant.quota_reclaim", params)
 	response, err := tenantQuotaBalanceResponse(sourceType, sourceId, grant)
@@ -201,23 +210,36 @@ func respondTenantQuotaGrants(c *gin.Context, targetType string, targetId int) {
 		respondTenantQuotaError(c, err)
 		return
 	}
+	maxBudget, unlimited, err := model.GetTenantQuotaBudgetLimit(targetType, targetId)
+	if err != nil {
+		respondTenantQuotaError(c, err)
+		return
+	}
 	grants, err := model.ListTenantQuotaGrants(model.TenantQuotaGrantQuery{TargetType: targetType, TargetId: targetId})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	outGrants, err := model.ListTenantQuotaGrants(model.TenantQuotaGrantQuery{SourceType: targetType, SourceId: targetId})
+	allocatedTargets, err := model.ListTenantQuotaAllocatedTargets(targetType, targetId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	totalQuota, err := model.GetTenantQuotaTotalReceived(targetType, targetId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, tenantQuotaSummary{
-		TargetType: targetType,
-		TargetId:   targetId,
-		Quota:      quota,
-		QuotaOut:   quotaOut,
-		Grants:     grants,
-		OutGrants:  outGrants,
+		TargetType:       targetType,
+		TargetId:         targetId,
+		MaxBudget:        maxBudget,
+		Unlimited:        unlimited,
+		TotalQuota:       totalQuota,
+		Quota:            quota,
+		QuotaOut:         quotaOut,
+		Grants:           grants,
+		AllocatedTargets: allocatedTargets,
 	})
 }
 
@@ -225,6 +247,12 @@ func GetOrganizationQuotaGrants(c *gin.Context) {
 	org, ok := loadOrganizationForAdmin(c)
 	if !ok {
 		return
+	}
+	if org.MaxBudget >= 0 {
+		if err := model.ReconcileOrganizationBudgetQuota(org.Id); err != nil {
+			respondTenantQuotaError(c, err)
+			return
+		}
 	}
 	respondTenantQuotaGrants(c, model.TenantQuotaTargetOrganization, org.Id)
 }
@@ -241,6 +269,12 @@ func AllocateOrganizationQuota(c *gin.Context) {
 	org, ok := loadOrganizationForAdmin(c)
 	if !ok {
 		return
+	}
+	if org.MaxBudget >= 0 {
+		if err := model.ReconcileOrganizationBudgetQuota(org.Id); err != nil {
+			respondTenantQuotaError(c, err)
+			return
+		}
 	}
 	allocateTenantQuota(c, model.TenantQuotaTargetOrganization, org.Id)
 }

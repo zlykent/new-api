@@ -32,6 +32,15 @@ export type UserStatus = z.infer<typeof userStatusSchema>
 export const userRoleSchema = z.number()
 export type UserRole = z.infer<typeof userRoleSchema>
 
+/** 用户所属组织，仅用于管理员用户列表展示 */
+export const userOrganizationSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  display_name: z.string().optional(),
+  role: z.string().optional(),
+})
+export type UserOrganization = z.infer<typeof userOrganizationSchema>
+
 export const userSchema = z.object({
   id: z.number(),
   username: z.string(),
@@ -59,6 +68,7 @@ export const userSchema = z.object({
   last_login_at: z.number().optional(),
   DeletedAt: z.any().nullable().optional(),
   remark: z.string().optional(),
+  organization: userOrganizationSchema.nullable().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),

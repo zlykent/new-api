@@ -350,8 +350,7 @@ func UpdateTeam(c *gin.Context) {
 		return
 	}
 	if access == teamAccessTeamAdmin {
-		// Team admins may edit the custom parameters and remark of their own
-		// team; everything else belongs to organization or global admins.
+		// 团队管理员可编辑本团队的模型自定义参数与备注，其余字段由组织或全局管理员维护。
 		if trimmed := strings.TrimSpace(request.Name); trimmed != "" && trimmed != team.Name {
 			respondTenantError(c, http.StatusForbidden, "Permission denied")
 			return
@@ -369,17 +368,19 @@ func UpdateTeam(c *gin.Context) {
 			return
 		}
 		if request.policyChangesOutside(&team.TenantPolicy, map[string]bool{
-			"custom_params":       true,
-			"model_custom_params": true,
-			"remark":              true,
+			"custom_params":           true,
+			"model_custom_params":     true,
+			"own_model_custom_params": true,
+			"remark":                  true,
 		}) {
 			respondTenantError(c, http.StatusForbidden, "Permission denied")
 			return
 		}
 		restricted := tenantPolicyInput{
-			CustomParams:      request.CustomParams,
-			ModelCustomParams: request.ModelCustomParams,
-			Remark:            request.Remark,
+			CustomParams:         request.CustomParams,
+			ModelCustomParams:    request.ModelCustomParams,
+			OwnModelCustomParams: request.OwnModelCustomParams,
+			Remark:               request.Remark,
 		}
 		if err := restricted.applyToPolicy(&team.TenantPolicy, false); err != nil {
 			common.ApiError(c, err)
@@ -428,7 +429,8 @@ func UpdateTeam(c *gin.Context) {
 	team.UpdatedAt = common.GetTimestamp()
 	if err := model.DB.Model(&model.Team{}).Where("id = ?", team.Id).
 		Select("name", "display_name", "team_member_budget", "status", "models", "max_budget", "budget_duration",
-			"budget_reset_at", "rpm_limit", "tpm_limit", "model_rpm_limits", "model_tpm_limits", "custom_params", "model_custom_params", "remark", "updated_at").
+			"budget_reset_at", "rpm_limit", "tpm_limit", "model_rpm_limits", "model_tpm_limits", "custom_params",
+			"model_custom_params", "own_model_custom_params", "remark", "updated_at").
 		Updates(team).Error; err != nil {
 		common.ApiError(c, err)
 		return

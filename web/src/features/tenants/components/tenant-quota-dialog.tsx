@@ -22,7 +22,6 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   StaticDataTable,
   type StaticDataTableColumn,
@@ -38,7 +37,6 @@ import {
   formatTimestampToDate,
   getEditableQuotaStep,
   parseQuotaFromDollars,
-  quotaUnitsToDollars,
 } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
@@ -59,6 +57,7 @@ import { fetchAllPages } from '../lib/fetch-all-pages'
 import { getTenantDisplayName, getTenantUserLabel } from '../lib/tenant-display'
 import type {
   TenantQuotaAccountType,
+  TenantQuotaAllocatedTarget,
   TenantQuotaGrant,
   TenantQuotaTargetType,
 } from '../types'
@@ -192,14 +191,10 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
   const [allocateTargetId, setAllocateTargetId] = useState(0)
   const [allocateAmount, setAllocateAmount] = useState(0)
   const [allocateRemark, setAllocateRemark] = useState('')
-  const [reclaimTarget, setReclaimTarget] = useState<TenantQuotaGrant | null>(
-    null
-  )
-  const [reclaimAmount, setReclaimAmount] = useState(0)
-  const [reclaimRemark, setReclaimRemark] = useState('')
   const [submitting, setSubmitting] = useState<
     'topup' | 'allocate' | 'reclaim' | null
   >(null)
+  const [detailTargetKey, setDetailTargetKey] = useState<string | null>(null)
 
   const {
     data: summary,
@@ -216,12 +211,17 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
           t(TENANT_ERROR_MESSAGES.QUOTA_LOAD_FAILED)
         )
       }
+      const quota = result.data?.quota ?? 0
+      const quotaOut = result.data?.quota_out ?? 0
       return {
-        quota: result.data?.quota ?? 0,
-        quotaOut: result.data?.quota_out ?? 0,
+        maxBudget: result.data?.max_budget ?? -1,
+        unlimited: result.data?.unlimited ?? false,
+        totalQuota: result.data?.total_quota ?? quota + quotaOut,
+        quota,
+        quotaOut,
         grants: Array.isArray(result.data?.grants) ? result.data.grants : [],
-        outGrants: Array.isArray(result.data?.out_grants)
-          ? result.data.out_grants
+        allocatedTargets: Array.isArray(result.data?.allocated_targets)
+          ? result.data.allocated_targets
           : [],
       }
     },
@@ -279,22 +279,17 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
     return t('Project #{{id}}', { id: grant.source_id })
   }
 
-  const resolveGrantTarget = (grant: TenantQuotaGrant) => {
-    const known = targetLabelMap.get(`${grant.target_type}:${grant.target_id}`)
+  const getTargetTypeLabel = (type: string) => {
+    if (type === 'team') return t('Team')
+    if (type === 'project') return t('Project')
+    if (type === 'organization') return t('Organization')
+    return t('Member')
+  }
+
+  const resolveTargetLabel = (type: string, id: number) => {
+    const known = targetLabelMap.get(`${type}:${id}`)
     if (known) return known
-    let typeLabel = t('Project')
-    if (grant.target_type === 'team') {
-      typeLabel = t('Team')
-    } else if (grant.target_type === 'organization') {
-      typeLabel = t('Organization')
-    } else if (
-      grant.target_type === 'organization_member' ||
-      grant.target_type === 'team_member' ||
-      grant.target_type === 'project_member'
-    ) {
-      typeLabel = t('Member')
-    }
-    return t('{{type}} #{{id}}', { type: typeLabel, id: grant.target_id })
+    return t('{{type}} #{{id}}', { type: getTargetTypeLabel(type), id })
   }
 
   const resetForms = () => {
@@ -305,9 +300,7 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
     setAllocateTargetId(0)
     setAllocateAmount(0)
     setAllocateRemark('')
-    setReclaimTarget(null)
-    setReclaimAmount(0)
-    setReclaimRemark('')
+    setDetailTargetKey(null)
   }
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -354,7 +347,7 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
       toast.error(t('Enter an amount greater than 0'))
       return
     }
-    if (amount > (summary?.quota ?? 0)) {
+    if (!summary?.unlimited && amount > (summary?.quota ?? 0)) {
       toast.error(t('Insufficient available quota'))
       return
     }
@@ -386,36 +379,32 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
     }
   }
 
-  const openReclaim = (grant: TenantQuotaGrant) => {
-    setReclaimTarget(grant)
-    setReclaimAmount(quotaUnitsToDollars(grant.remaining))
-    setReclaimRemark('')
-  }
-
   const handleReclaim = async () => {
-    if (!reclaimTarget || reclaimTarget.kind !== 'allocation') return
-    const amount = parseQuotaFromDollars(reclaimAmount)
-    if (amount <= 0) {
-      toast.error(t('Enter an amount greater than 0'))
+    const amount = parseQuotaFromDollars(allocateAmount)
+    if (allocateTargetId <= 0) {
+      toast.error(t('Select a target'))
       return
     }
-    if (amount > reclaimTarget.remaining) {
-      toast.error(t('Reclaim amount exceeds the remaining allocated quota'))
+    if (amount <= 0) {
+      toast.error(t('Enter an amount greater than 0'))
       return
     }
     setSubmitting('reclaim')
     try {
       const result = await reclaimTenantQuota(targetType, targetId, {
-        grant_id: reclaimTarget.id,
+        target_type: allocateType,
+        target_id: allocateTargetId,
         amount,
-        remark: reclaimRemark.trim() || undefined,
+        remark: allocateRemark.trim() || undefined,
       })
       if (!result.success) {
         handleServerError(result, t(TENANT_ERROR_MESSAGES.QUOTA_RECLAIM_FAILED))
         return
       }
       toast.success(t(TENANT_SUCCESS_MESSAGES.QUOTA_RECLAIMED))
-      setReclaimTarget(null)
+      setAllocateTargetId(0)
+      setAllocateAmount(0)
+      setAllocateRemark('')
       await refetchSummary()
       props.onChanged?.()
     } catch (error) {
@@ -425,18 +414,31 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
     }
   }
 
+  const renderGrantKind = (kind: string) => {
+    let label = 'Allocation'
+    let variant: 'success' | 'warning' | 'info' = 'info'
+    if (kind === 'topup') {
+      label = 'Top-up'
+      variant = 'success'
+    } else if (kind === 'reclaim') {
+      label = 'Reclaim'
+      variant = 'warning'
+    }
+    return (
+      <StatusBadge
+        label={t(label)}
+        variant={variant}
+        copyable={false}
+        className='-ml-1.5'
+      />
+    )
+  }
+
   const receivedColumns: StaticDataTableColumn<TenantQuotaGrant>[] = [
     {
       id: 'kind',
       header: t('Type'),
-      cell: (grant) => (
-        <StatusBadge
-          label={t(grant.kind === 'topup' ? 'Top-up' : 'Allocation')}
-          variant={grant.kind === 'topup' ? 'success' : 'info'}
-          copyable={false}
-          className='-ml-1.5'
-        />
-      ),
+      cell: (grant) => renderGrantKind(grant.kind),
     },
     {
       id: 'source',
@@ -450,25 +452,10 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
       header: t('Amount'),
       cell: (grant) => (
         <span className='text-sm tabular-nums'>
-          {formatQuotaWithCurrency(grant.amount, { abbreviate: false })}
-        </span>
-      ),
-    },
-    {
-      id: 'reclaimed',
-      header: t('Reclaimed'),
-      cell: (grant) => (
-        <span className='text-sm tabular-nums'>
-          {formatQuotaWithCurrency(grant.reclaimed, { abbreviate: false })}
-        </span>
-      ),
-    },
-    {
-      id: 'remaining',
-      header: t('Remaining'),
-      cell: (grant) => (
-        <span className='text-sm tabular-nums'>
-          {formatQuotaWithCurrency(grant.remaining, { abbreviate: false })}
+          {formatQuotaWithCurrency(
+            grant.kind === 'reclaim' ? -grant.amount : grant.amount,
+            { abbreviate: false }
+          )}
         </span>
       ),
     },
@@ -492,38 +479,70 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
     },
   ]
 
-  const allocatedColumns: StaticDataTableColumn<TenantQuotaGrant>[] = [
+  const allocatedColumns: StaticDataTableColumn<TenantQuotaAllocatedTarget>[] =
+    [
+      {
+        id: 'type',
+        header: t('Type'),
+        cell: (target) => (
+          <span className='text-sm'>
+            {getTargetTypeLabel(target.target_type)}
+          </span>
+        ),
+      },
+      {
+        id: 'target',
+        header: t('Target'),
+        cell: (target) => (
+          <span className='text-sm'>
+            {resolveTargetLabel(target.target_type, target.target_id)}
+          </span>
+        ),
+      },
+      {
+        id: 'amount',
+        header: t('Amount'),
+        cell: (target) => (
+          <span className='text-sm tabular-nums'>
+            {formatQuotaWithCurrency(target.net, { abbreviate: false })}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: t('Actions'),
+        className: 'w-32 text-right',
+        cell: (target) => (
+          <div className='flex justify-end'>
+            <Button
+              variant='outline'
+              size='sm'
+              onClick={() =>
+                setDetailTargetKey(`${target.target_type}:${target.target_id}`)
+              }
+            >
+              {t('View details')}
+            </Button>
+          </div>
+        ),
+      },
+    ]
+
+  const detailColumns: StaticDataTableColumn<TenantQuotaGrant>[] = [
     {
-      id: 'target',
-      header: t('Target'),
-      cell: (grant) => (
-        <span className='text-sm'>{resolveGrantTarget(grant)}</span>
-      ),
+      id: 'kind',
+      header: t('Type'),
+      cell: (grant) => renderGrantKind(grant.kind),
     },
     {
       id: 'amount',
       header: t('Amount'),
       cell: (grant) => (
         <span className='text-sm tabular-nums'>
-          {formatQuotaWithCurrency(grant.amount, { abbreviate: false })}
-        </span>
-      ),
-    },
-    {
-      id: 'reclaimed',
-      header: t('Reclaimed'),
-      cell: (grant) => (
-        <span className='text-sm tabular-nums'>
-          {formatQuotaWithCurrency(grant.reclaimed, { abbreviate: false })}
-        </span>
-      ),
-    },
-    {
-      id: 'remaining',
-      header: t('Remaining'),
-      cell: (grant) => (
-        <span className='text-sm tabular-nums'>
-          {formatQuotaWithCurrency(grant.remaining, { abbreviate: false })}
+          {formatQuotaWithCurrency(
+            grant.kind === 'reclaim' ? -grant.amount : grant.amount,
+            { abbreviate: false }
+          )}
         </span>
       ),
     },
@@ -545,33 +564,22 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
         </span>
       ),
     },
-    {
-      id: 'actions',
-      header: '',
-      className: 'w-24 text-right',
-      cell: (grant) => {
-        if (grant.kind !== 'allocation' || grant.remaining <= 0) {
-          return <span className='text-muted-foreground text-sm'>-</span>
-        }
-        return (
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => openReclaim(grant)}
-          >
-            {t('Reclaim')}
-          </Button>
-        )
-      },
-    },
   ]
 
   const grants = summary?.grants ?? []
-  const outGrants = summary?.outGrants ?? []
+  const allocatedTargets = summary?.allocatedTargets ?? []
+  const detailTarget = detailTargetKey
+    ? (allocatedTargets.find(
+        (target) =>
+          `${target.target_type}:${target.target_id}` === detailTargetKey
+      ) ?? null)
+    : null
+  const showTopup = targetType !== 'project' && !summary?.unlimited
 
-  const formatSummaryQuota = (value: number) => {
+  const formatSummaryQuota = (value: number, unlimited = false) => {
     if (summaryLoading) return t('Loading...')
     if (summaryError) return '-'
+    if (unlimited && summary?.unlimited) return t('Unlimited')
     return formatQuotaWithCurrency(value, { abbreviate: false })
   }
 
@@ -598,13 +606,21 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
         }
       >
         <div className='space-y-4'>
-          <div className='grid gap-3 sm:grid-cols-2'>
+          <div className='grid gap-3 sm:grid-cols-3'>
+            <div className='rounded-lg border p-3'>
+              <div className='text-muted-foreground text-xs'>
+                {t('Total quota')}
+              </div>
+              <div className='mt-1 text-lg font-semibold tabular-nums'>
+                {formatSummaryQuota(summary?.totalQuota ?? 0, true)}
+              </div>
+            </div>
             <div className='rounded-lg border p-3'>
               <div className='text-muted-foreground text-xs'>
                 {t('Available quota')}
               </div>
               <div className='mt-1 text-lg font-semibold tabular-nums'>
-                {formatSummaryQuota(summary?.quota ?? 0)}
+                {formatSummaryQuota(summary?.quota ?? 0, true)}
               </div>
             </div>
             <div className='rounded-lg border p-3'>
@@ -618,13 +634,9 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
           </div>
 
           <div
-            className={
-              targetType === 'project'
-                ? 'grid gap-3'
-                : 'grid gap-3 md:grid-cols-2'
-            }
+            className={showTopup ? 'grid gap-3 md:grid-cols-2' : 'grid gap-3'}
           >
-            {targetType !== 'project' && (
+            {showTopup && (
               <div className='space-y-3 rounded-lg border p-4'>
                 <div className='space-y-1'>
                   <h3 className='text-sm font-medium'>{t('Top up quota')}</h3>
@@ -684,7 +696,7 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
                 <h3 className='text-sm font-medium'>{t('Allocate quota')}</h3>
                 <p className='text-muted-foreground text-xs'>
                   {t(
-                    'Distribute available quota to targets within this scope.'
+                    'Distribute available quota to targets, or reclaim it from them.'
                   )}
                 </p>
               </div>
@@ -749,11 +761,13 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
                   }
                 />
                 <p className='text-muted-foreground text-xs'>
-                  {t('Available: {{amount}}', {
-                    amount: formatQuotaWithCurrency(summary?.quota ?? 0, {
-                      abbreviate: false,
-                    }),
-                  })}
+                  {summary?.unlimited
+                    ? t('Available: Unlimited')
+                    : t('Available: {{amount}}', {
+                        amount: formatQuotaWithCurrency(summary?.quota ?? 0, {
+                          abbreviate: false,
+                        }),
+                      })}
                 </p>
               </div>
               <div className='space-y-1'>
@@ -771,15 +785,27 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
                   onChange={(event) => setAllocateRemark(event.target.value)}
                 />
               </div>
-              <Button
-                size='sm'
-                disabled={submitting !== null}
-                onClick={() => {
-                  void handleAllocate()
-                }}
-              >
-                {t('Allocate')}
-              </Button>
+              <div className='flex flex-wrap gap-2'>
+                <Button
+                  size='sm'
+                  disabled={submitting !== null}
+                  onClick={() => {
+                    void handleAllocate()
+                  }}
+                >
+                  {t('Allocate')}
+                </Button>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={submitting !== null}
+                  onClick={() => {
+                    void handleReclaim()
+                  }}
+                >
+                  {t('Reclaim')}
+                </Button>
+              </div>
             </div>
           </div>
 
@@ -800,77 +826,78 @@ export function TenantQuotaDialog(props: TenantQuotaDialogProps) {
             <TabsContent value='allocated'>
               <StaticDataTable
                 columns={allocatedColumns}
-                data={outGrants}
-                getRowKey={(grant) => grant.id}
-                empty={summaryLoading ? false : outGrants.length === 0}
+                data={allocatedTargets}
+                getRowKey={(target) =>
+                  `${target.target_type}:${target.target_id}`
+                }
+                empty={summaryLoading ? false : allocatedTargets.length === 0}
                 emptyContent={getEmptyContent(t('No quota allocations found'))}
               />
             </TabsContent>
           </Tabs>
         </div>
       </Dialog>
-
-      <ConfirmDialog
-        className='sm:max-w-md'
-        open={!!reclaimTarget}
-        onOpenChange={(open) => {
-          if (!open && submitting !== 'reclaim') setReclaimTarget(null)
-        }}
-        title={t('Reclaim quota')}
-        desc={t(
-          'Only the remaining allocated quota can be reclaimed. Consumed quota is not recoverable and personal balances are never touched.'
-        )}
-        confirmText={t('Reclaim')}
-        isLoading={submitting === 'reclaim'}
-        handleConfirm={() => {
-          void handleReclaim()
-        }}
-      >
-        <div className='space-y-3'>
-          <p className='text-muted-foreground text-xs'>
-            {reclaimTarget
-              ? t('Reclaimable: {{amount}}', {
-                  amount: formatQuotaWithCurrency(reclaimTarget.remaining, {
+      {detailTarget ? (
+        <Dialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setDetailTargetKey(null)
+          }}
+          title={resolveTargetLabel(
+            detailTarget.target_type,
+            detailTarget.target_id
+          )}
+          description={t('Allocation and reclaim records for this target.')}
+          contentClassName='sm:max-w-3xl'
+          footer={
+            <Button variant='outline' onClick={() => setDetailTargetKey(null)}>
+              {t('Close')}
+            </Button>
+          }
+        >
+          <div className='space-y-4'>
+            <div className='grid gap-3 sm:grid-cols-3'>
+              <div className='rounded-lg border p-3'>
+                <div className='text-muted-foreground text-xs'>
+                  {t('Allocated')}
+                </div>
+                <div className='mt-1 text-lg font-semibold tabular-nums'>
+                  {formatQuotaWithCurrency(detailTarget.allocated, {
                     abbreviate: false,
-                  }),
-                })
-              : null}
-          </p>
-          <div className='space-y-1'>
-            <label
-              htmlFor='tenant-quota-reclaim-amount'
-              className='text-sm font-medium'
-            >
-              {t('Amount ({{currency}})', { currency: currencyLabel })}
-            </label>
-            <Input
-              id='tenant-quota-reclaim-amount'
-              type='number'
-              min='0'
-              step={quotaStep}
-              value={reclaimAmount}
-              onChange={(event) =>
-                setReclaimAmount(Number.parseFloat(event.target.value) || 0)
-              }
+                  })}
+                </div>
+              </div>
+              <div className='rounded-lg border p-3'>
+                <div className='text-muted-foreground text-xs'>
+                  {t('Reclaimed')}
+                </div>
+                <div className='mt-1 text-lg font-semibold tabular-nums'>
+                  {formatQuotaWithCurrency(detailTarget.reclaimed, {
+                    abbreviate: false,
+                  })}
+                </div>
+              </div>
+              <div className='rounded-lg border p-3'>
+                <div className='text-muted-foreground text-xs'>
+                  {t('Net allocated')}
+                </div>
+                <div className='mt-1 text-lg font-semibold tabular-nums'>
+                  {formatQuotaWithCurrency(detailTarget.net, {
+                    abbreviate: false,
+                  })}
+                </div>
+              </div>
+            </div>
+            <StaticDataTable
+              columns={detailColumns}
+              data={detailTarget.grants}
+              getRowKey={(grant) => grant.id}
+              empty={detailTarget.grants.length === 0}
+              emptyContent={t('No quota allocations found')}
             />
           </div>
-          <div className='space-y-1'>
-            <label
-              htmlFor='tenant-quota-reclaim-remark'
-              className='text-sm font-medium'
-            >
-              {t('Remark')}
-            </label>
-            <Input
-              id='tenant-quota-reclaim-remark'
-              maxLength={255}
-              placeholder={t('Optional')}
-              value={reclaimRemark}
-              onChange={(event) => setReclaimRemark(event.target.value)}
-            />
-          </div>
-        </div>
-      </ConfirmDialog>
+        </Dialog>
+      ) : null}
     </>
   )
 }

@@ -379,6 +379,7 @@ func migrateDB() error {
 		&UserAccessToken{},
 		&Organization{},
 		&OrganizationMember{},
+		&OrganizationInvitation{},
 		&Team{},
 		&TeamMember{},
 		&Project{},

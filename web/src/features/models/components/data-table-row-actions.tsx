@@ -28,9 +28,16 @@ import {
   DropdownMenuItem,
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
-import { useCanEditModelPricing } from '@/features/model-pricing/api'
-import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
-import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
+import { useModelPricingAccess } from '@/features/model-pricing/api'
+import {
+  canManageResourceScope,
+  normalizeResourceScope,
+  RESOURCE_SCOPE,
+} from '@/features/tenants/lib/resource-scope'
+import {
+  useDefaultResourceScopeTarget,
+  useIsGlobalAdmin,
+} from '@/features/tenants/lib/resource-scope-options'
 
 import { handleToggleModelStatus, isModelEnabled } from '../lib'
 import type { Model } from '../types'
@@ -43,17 +50,29 @@ interface DataTableRowActionsProps {
 
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
-  const canPrice = useCanEditModelPricing()
+  const canManagePricing = useModelPricingAccess()
   const isAdmin = useIsGlobalAdmin()
+  const defaultTarget = useDefaultResourceScopeTarget()
   const model = row.original
+  // 公共模型定价仅超级管理员可维护，组织、团队、项目归属由对应管理者维护。
+  const canPrice = canManagePricing({
+    ownerScope: model.owner_scope,
+    ownerId: model.owner_id,
+  })
   const { setOpen, setCurrentRow } = useModels()
   const queryClient = useQueryClient()
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
 
   const isEnabled = isModelEnabled(model)
-  // 已有元数据的公共模型对非全局管理员只读，未建模的目录模型可创建到可管理范围。
+  // 未建模的目录模型可创建到可管理范围；已有元数据的公共模型对非全局管理员
+  // 可在其可管理范围内保存自有自定义参数，但不能直接修改或删除公共记录。
   const canManage =
     model.id === 0 || canManageResourceScope(model.owner_scope, isAdmin)
+  const canEdit =
+    canManage ||
+    (!isAdmin &&
+      normalizeResourceScope(model.owner_scope) === RESOURCE_SCOPE.PUBLIC &&
+      defaultTarget.scope !== RESOURCE_SCOPE.PUBLIC)
 
   const handleEdit = () => {
     setCurrentRow(model)
@@ -73,7 +92,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
       <Button
         variant='ghost'
         size='sm'
-        disabled={!canManage}
+        disabled={!canEdit}
         onClick={handleEdit}
         title={model.id > 0 ? t('Edit') : t('Add metadata')}
       >

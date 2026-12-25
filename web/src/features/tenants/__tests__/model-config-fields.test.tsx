@@ -497,6 +497,7 @@ describe('ModelConfigField', () => {
 
 function ProjectSectionHarness(props: {
   models: string[]
+  selectedModels?: string[]
   onSubmit?: (values: ProjectFormValues) => void
 }) {
   const form = useForm<ProjectFormValues>({
@@ -505,6 +506,7 @@ function ProjectSectionHarness(props: {
       ...PROJECT_FORM_DEFAULT_VALUES,
       team_id: 1,
       name: 'alpha',
+      models: props.selectedModels ?? [],
     },
   })
   return (
@@ -564,5 +566,37 @@ describe('TenantModelConfigSection', () => {
       model_tpm_limits: '{"gpt-4o":100000}',
       model_custom_params: '{\n  "gpt-4o": {\n    "temperature": 0.2\n  }\n}',
     })
+  })
+
+  test('lists only whitelisted models in the configuration table', () => {
+    render(
+      <ProjectSectionHarness
+        models={['gpt-4o', 'claude-3']}
+        selectedModels={['gpt-4o']}
+      />
+    )
+
+    expect(
+      screen.getByRole('spinbutton', { name: 'RPM limit for gpt-4o' })
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('spinbutton', { name: 'RPM limit for claude-3' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('lists every candidate model when the whitelist is empty', () => {
+    render(
+      <ProjectSectionHarness
+        models={['gpt-4o', 'claude-3']}
+        selectedModels={[]}
+      />
+    )
+
+    expect(
+      screen.getByRole('spinbutton', { name: 'RPM limit for gpt-4o' })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('spinbutton', { name: 'RPM limit for claude-3' })
+    ).toBeInTheDocument()
   })
 })

@@ -25,6 +25,8 @@ import type {
   GetTeamsParams,
   GetTeamTokensParams,
   Organization,
+  OrganizationInvitation,
+  OrganizationInvitationPayload,
   OrganizationMember,
   OrganizationMemberPayload,
   OrganizationMemberResponse,
@@ -174,6 +176,31 @@ export async function getOrganizationTokens(
 ): Promise<ApiResponse<PageData<TeamToken>>> {
   const res = await api.get(
     `/api/organization/${id}/tokens?${buildListQuery(params)}`
+  )
+  return res.data
+}
+
+export async function getOrganizationInvitations(
+  id: number
+): Promise<ApiResponse<OrganizationInvitation[]>> {
+  const res = await api.get(`/api/organization/${id}/invitations`)
+  return res.data
+}
+
+export async function createOrganizationInvitation(
+  id: number,
+  data: OrganizationInvitationPayload
+): Promise<ApiResponse<OrganizationInvitation>> {
+  const res = await api.post(`/api/organization/${id}/invitations`, data)
+  return res.data
+}
+
+export async function revokeOrganizationInvitation(
+  id: number,
+  invitationId: number
+): Promise<ApiResponse<OrganizationInvitation>> {
+  const res = await api.delete(
+    `/api/organization/${id}/invitations/${invitationId}`
   )
   return res.data
 }

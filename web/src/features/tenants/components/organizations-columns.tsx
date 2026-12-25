@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
-import { Coins, KeyRound, Pencil, Trash2, Users } from 'lucide-react'
+import { Coins, KeyRound, Pencil, Trash2, UserPlus, Users } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -49,6 +49,7 @@ type OrganizationColumnActions = {
   isRoot: boolean
   onEdit: (organization: Organization) => void
   onMembers: (organization: Organization) => void
+  onInvitations: (organization: Organization) => void
   onTokens: (organization: Organization) => void
   onQuota: (organization: Organization) => void
   onDelete: (organization: Organization) => void
@@ -56,8 +57,16 @@ type OrganizationColumnActions = {
 
 export function useOrganizationColumns(props: OrganizationColumnActions) {
   const { t } = useTranslation()
-  const { isAdmin, isRoot, onEdit, onMembers, onTokens, onQuota, onDelete } =
-    props
+  const {
+    isAdmin,
+    isRoot,
+    onEdit,
+    onMembers,
+    onInvitations,
+    onTokens,
+    onQuota,
+    onDelete,
+  } = props
 
   return useMemo<ColumnDef<Organization>[]>(
     () => [
@@ -191,6 +200,12 @@ export function useOrganizationColumns(props: OrganizationColumnActions) {
                       <Users size={16} />
                     </DropdownMenuShortcut>
                   </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => onInvitations(organization)}>
+                    {t('Invite links')}
+                    <DropdownMenuShortcut>
+                      <UserPlus size={16} />
+                    </DropdownMenuShortcut>
+                  </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => onTokens(organization)}>
                     {t('API Keys')}
                     <DropdownMenuShortcut>
@@ -225,6 +240,16 @@ export function useOrganizationColumns(props: OrganizationColumnActions) {
         enableSorting: false,
       },
     ],
-    [isAdmin, isRoot, onDelete, onEdit, onMembers, onQuota, onTokens, t]
+    [
+      isAdmin,
+      isRoot,
+      onDelete,
+      onEdit,
+      onInvitations,
+      onMembers,
+      onQuota,
+      onTokens,
+      t,
+    ]
   )
 }

@@ -63,26 +63,37 @@ export function getResourceScopeLabel(
   return t('Public')
 }
 
-// getResourceScopeOptions 返回可选归属范围；非全局管理员不能选择公共归属。
+// getResourceScopeOptions 返回可选归属范围；全局管理员仅能选择公共与组织归属，
+// 团队和项目属于组织内部资源，由组织内管理者维护。
 export function getResourceScopeOptions(t: TFunction, isAdmin: boolean) {
-  const options: { label: string; value: ResourceScopeType }[] = [
-    { label: t('Organization'), value: RESOURCE_SCOPE.ORGANIZATION },
+  const organizationOption = {
+    label: t('Organization'),
+    value: RESOURCE_SCOPE.ORGANIZATION,
+  }
+  if (isAdmin) {
+    return [
+      { label: t('Public'), value: RESOURCE_SCOPE.PUBLIC },
+      organizationOption,
+    ]
+  }
+  return [
+    organizationOption,
     { label: t('Team'), value: RESOURCE_SCOPE.TEAM },
     { label: t('Project'), value: RESOURCE_SCOPE.PROJECT },
   ]
-  if (isAdmin) {
-    options.unshift({ label: t('Public'), value: RESOURCE_SCOPE.PUBLIC })
-  }
-  return options
 }
 
 // canManageResourceScope 判断当前用户是否可修改该资源：公共资源仅全局管理员可管理，
-// 租户范围资源由后端校验对应的租户管理权限。
+// 组织归属由全局管理员与组织管理者管理，团队、项目归属由对应租户管理者管理，
+// 全局管理员不参与管理；租户范围资源由后端校验对应的租户管理权限。
 export function canManageResourceScope(
   scope: string | null | undefined,
   isAdmin: boolean
 ): boolean {
-  return isAdmin || normalizeResourceScope(scope) !== RESOURCE_SCOPE.PUBLIC
+  const normalized = normalizeResourceScope(scope)
+  if (normalized === RESOURCE_SCOPE.PUBLIC) return isAdmin
+  if (isAdmin) return normalized === RESOURCE_SCOPE.ORGANIZATION
+  return true
 }
 
 // isResourceScopeOwnerMissing 判断非公共归属是否缺少归属实体。

@@ -461,10 +461,6 @@ type RecordTaskBillingLogParams struct {
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
-	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
-		return
-	}
-	username, _ := GetUsernameById(params.UserId, false)
 	tokenName := ""
 	var tenant *TenantContext
 	if params.TokenId > 0 {
@@ -480,6 +476,10 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		}
 		tenant.RecordUsage(int64(params.Quota), 0, params.ModelName, memberUserId)
 	}
+	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
+		return
+	}
+	username, _ := GetUsernameById(params.UserId, false)
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	log := &Log{

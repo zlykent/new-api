@@ -404,11 +404,22 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 
 	modelName := taskModelName(task)
 
-	// 获取模型价格和倍率
-	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
-	// 只有配置了倍率(非固定价格)时才按 token 重新计费
-	if !hasRatioSetting || modelRatio <= 0 {
-		return false
+	// 获取模型倍率：提交时冻结的倍率优先（可能来自租户定价），
+	// 旧任务或未记录倍率时回退全局配置。
+	modelRatio := 0.0
+	billingContext := task.PrivateData.BillingContext
+	switch {
+	case billingContext != nil && billingContext.ModelRatio > 0:
+		modelRatio = billingContext.ModelRatio
+	case billingContext != nil && billingContext.ModelPrice == -1:
+		// 按倍率计费且冻结倍率为 0（免费模型），不再回退全局倍率
+	default:
+		var hasRatioSetting bool
+		modelRatio, hasRatioSetting, _ = ratio_setting.GetModelRatio(modelName)
+		// 只有配置了倍率(非固定价格)时才按 token 重新计费
+		if !hasRatioSetting || modelRatio <= 0 {
+			return false
+		}
 	}
 
 	// 获取用户和组的倍率信息

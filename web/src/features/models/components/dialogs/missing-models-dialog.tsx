@@ -34,6 +34,7 @@ import {
   EmptyTitle,
 } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { createServerError } from '@/lib/server-error-message'
 
@@ -54,6 +55,7 @@ export function MissingModelsDialog({
 }: MissingModelsDialogProps) {
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useModels()
+  const isAdmin = useIsGlobalAdmin()
   const isMobile = useIsMobile()
   const [searchTerm, setSearchTerm] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
@@ -133,9 +135,12 @@ export function MissingModelsDialog({
       bodyClassName='space-y-4'
       initialFocus={!isMobile}
       footer={
-        <Button variant='outline' onClick={() => setOpen('sync-wizard')}>
-          {t('Sync missing metadata')}
-        </Button>
+        // 同步缺失元数据依赖上游同步接口，仅全局管理员可用。
+        isAdmin ? (
+          <Button variant='outline' onClick={() => setOpen('sync-wizard')}>
+            {t('Sync missing metadata')}
+          </Button>
+        ) : undefined
       }
     >
       {isLoading && <LoadingState />}

@@ -236,6 +236,26 @@ export function useUsersColumns(): ColumnDef<User>[] {
         meta: { mobileOrder: 20 },
       },
       {
+        id: 'organization',
+        accessorFn: (row) => {
+          const organization = row.organization
+          if (!organization) return ''
+          return organization.display_name?.trim() || organization.name
+        },
+        header: t('Organization'),
+        cell: ({ row }) => {
+          const organization = row.original.organization
+          const label = organization?.display_name?.trim() || organization?.name
+          if (!label) {
+            return <span className='text-muted-foreground text-sm'>—</span>
+          }
+          return <LongText className='max-w-[160px] text-sm'>{label}</LongText>
+        },
+        enableSorting: false,
+        size: 160,
+        meta: { mobileOrder: 25 },
+      },
+      {
         id: 'invite_info',
         header: t('Invite Info'),
         cell: ({ row }) => {

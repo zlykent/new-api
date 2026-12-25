@@ -26,8 +26,8 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import {
-  useCanEditModelPricing,
   invalidateModelPricing,
+  useModelPricingAccess,
 } from '@/features/model-pricing/api'
 import { createServerError, getServerMessage } from '@/lib/server-error-message'
 
@@ -36,7 +36,10 @@ import type { Model } from '../../types'
 import { invalidateVendorData } from '../../vendor-api'
 
 interface ModelDeleteDialogProps {
-  models: Pick<Model, 'id' | 'model_name' | 'name_rule'>[]
+  models: Pick<
+    Model,
+    'id' | 'model_name' | 'name_rule' | 'owner_scope' | 'owner_id'
+  >[]
   onClose: () => void
   onSuccess?: () => void
 }
@@ -45,7 +48,14 @@ export function ModelDeleteDialog(props: ModelDeleteDialogProps) {
   const { t } = useTranslation()
   const checkboxId = useId()
   const pricingCheckboxId = useId()
-  const canEditPricing = useCanEditModelPricing()
+  const canManagePricing = useModelPricingAccess()
+  // 所选模型均归属于当前用户可维护的定价范围时才允许同时删除定价。
+  const canEditPricing = props.models.every((model) =>
+    canManagePricing({
+      ownerScope: model.owner_scope,
+      ownerId: model.owner_id,
+    })
+  )
   const supportsChannelRemoval = props.models.every(
     (model) => model.name_rule === 0
   )

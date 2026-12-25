@@ -112,6 +112,7 @@ const basePolicy = {
   model_tpm_limits: {},
   custom_params: {},
   model_custom_params: {},
+  own_model_custom_params: {},
   remark: '',
 }
 
@@ -234,6 +235,7 @@ function renderOrganizationActions(
       isRoot: permissions.isRoot ?? false,
       onEdit: vi.fn(),
       onMembers: vi.fn(),
+      onInvitations: vi.fn(),
       onTokens: vi.fn(),
       onQuota: vi.fn(),
       onDelete: vi.fn(),

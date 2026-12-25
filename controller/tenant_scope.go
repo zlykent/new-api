@@ -53,7 +53,7 @@ func requireGlobalTenantScope(c *gin.Context, membership *model.TenantScopeMembe
 
 // ensureChannelsManageable 校验给定渠道 ID 中存在的渠道均在当前用户的可管理范围内。
 func ensureChannelsManageable(c *gin.Context, membership *model.TenantScopeMembership, ids []int) bool {
-	if membership.All || len(ids) == 0 {
+	if len(ids) == 0 {
 		return true
 	}
 	var channels []model.Channel
@@ -72,9 +72,6 @@ func ensureChannelsManageable(c *gin.Context, membership *model.TenantScopeMembe
 
 // ensureTagChannelsManageable 校验标签下的渠道均在当前用户的可管理范围内，避免跨租户批量修改。
 func ensureTagChannelsManageable(c *gin.Context, membership *model.TenantScopeMembership, tag string) bool {
-	if membership.All {
-		return true
-	}
 	channels, err := model.GetChannelsByTag(tag, false, false)
 	if err != nil {
 		common.ApiError(c, err)

@@ -158,12 +158,15 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if err != nil {
 			return errors.New("invalid redemption code")
 		}
-		// 受限归属的兑换码仅归属范围内的用户可兑换；对外返回与无效兑换码一致，避免泄露存在性。
+		// 受限归属的兑换码仅归属范围内的用户可兑换；范围不匹配时返回独立错误，由展示层提示不可用于当前账户。
 		if !userInResourceScopeWithDB(tx, userId, redemption.OwnerScope, redemption.OwnerId) {
-			return errors.New("invalid redemption code")
+			return ErrRedeemOutOfScope
 		}
 		if redemption.Status != common.RedemptionCodeStatusEnabled {
-			return errors.New("redemption code already used")
+			if redemption.Status == common.RedemptionCodeStatusUsed {
+				return ErrRedeemAlreadyUsed
+			}
+			return errors.New("redemption code disabled")
 		}
 		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
 			return errors.New("redemption code expired")
@@ -182,12 +185,19 @@ func Redeem(key string, userId int) (quota int, err error) {
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
-			return errors.New("redemption code already used")
+			// 并发兑换时另一个事务已将该兑换码标记为已使用。
+			return ErrRedeemAlreadyUsed
 		}
 		return creditTopUpQuota(tx, userId, redemption.Quota, nil)
 	})
 	if err != nil {
 		common.SysError(common.LogText("redemption failed: %s", err.Error()))
+		if errors.Is(err, ErrRedeemOutOfScope) {
+			return 0, ErrRedeemOutOfScope
+		}
+		if errors.Is(err, ErrRedeemAlreadyUsed) {
+			return 0, ErrRedeemAlreadyUsed
+		}
 		return 0, ErrRedeemFailed
 	}
 	syncCreditUserQuotaCache(userId, redemption.Quota, common.LogText("redemption"))

@@ -193,10 +193,25 @@ func declaredEndpointNames(raw string) ([]string, error) {
 }
 
 func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPricingConversion, error) {
+	validate := func(values PricingValues) error {
+		return ValidateModelPricing(name, values)
+	}
+	previewLegacy := func(values PricingValues) (PricingValues, error) {
+		return PreviewModelPricing(name, values)
+	}
+	return previewModelPricingConversion(name, draft, validate, previewLegacy)
+}
+
+// previewModelPricingConversion 是转换预览的共用实现；validate 与 previewLegacy
+// 由调用方注入，公共定价与租户定价各自使用自己的已存配置作为校验基线。
+func previewModelPricingConversion(name string, draft PricingValues,
+	validate func(PricingValues) error,
+	previewLegacy func(PricingValues) (PricingValues, error),
+) (*ModelPricingConversion, error) {
 	if draft == nil {
 		return nil, errors.New("pricing draft is required")
 	}
-	if err := ValidateModelPricing(name, draft); err != nil {
+	if err := validate(draft); err != nil {
 		return nil, err
 	}
 	if draft["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
@@ -207,11 +222,11 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	legacyDraft := make(PricingValues, len(draft)+1)
 	maps.Copy(legacyDraft, draft)
 	legacyDraft["billing_setting.billing_mode"] = billing_setting.BillingModeRatio
-	effective, err := PreviewModelPricing(name, legacyDraft)
+	effective, err := previewLegacy(legacyDraft)
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateModelPricing(name, effective); err != nil {
+	if err := validate(effective); err != nil {
 		return nil, err
 	}
 	_, fixedPrice := effective["ModelPrice"]

@@ -223,6 +223,12 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 	})
 }
 
+// registerRequest 在注册用户字段之外接收组织邀请令牌。
+type registerRequest struct {
+	model.User
+	InviteToken string `json:"invite_token"`
+}
+
 // Read the registration and email requirements together so a settings change
 // cannot make a single request skip verification and still bind an email.
 func passwordRegistrationPolicy() (requireEmail bool, err error) {
@@ -243,18 +249,19 @@ func Register(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	var user model.User
-	if err := common.DecodeJson(c.Request.Body, &user); err != nil {
+	var request registerRequest
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	user := &request.User
 	user.Username = strings.TrimSpace(user.Username)
 	user.Email = model.NormalizeEmail(user.Email)
 	if user.Username == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := common.Validate.Struct(&user); err != nil {
+	if err := common.Validate.Struct(user); err != nil {
 		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
@@ -288,6 +295,17 @@ func Register(c *gin.Context) {
 		common.ApiErrorT(c, "Username already exists or has been deleted")
 		return
 	}
+	inviteToken := strings.TrimSpace(request.InviteToken)
+	if inviteToken != "" {
+		if _, _, err := model.GetOrganizationInvitationPreview(inviteToken); err != nil {
+			if respondOrganizationInvitationError(c, err) {
+				return
+			}
+			common.ApiErrorT(c, "Database error, please contact the administrator")
+			common.SysLog(common.LogText("GetOrganizationInvitationPreview error: %v", err))
+			return
+		}
+	}
 	// Allow correcting a taken username, then claim the code atomically before insertion.
 	if requireEmail && !common.ConsumeCodeWithKey(verifiedEmail, user.VerificationCode, common.EmailVerificationPurpose) {
 		common.ApiErrorT(c, "Verification code is incorrect or has expired")
@@ -303,9 +321,25 @@ func Register(c *gin.Context) {
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
 	}
-	if err := cleanUser.Insert(inviterId); err != nil {
+	if inviteToken == "" {
+		err = cleanUser.Insert(inviterId)
+	} else {
+		err = model.DB.Transaction(func(tx *gorm.DB) error {
+			if err := cleanUser.InsertWithTx(tx, inviterId); err != nil {
+				return err
+			}
+			return model.JoinOrganizationByInvitationWithTx(tx, inviteToken, cleanUser.Id)
+		})
+		if err == nil {
+			cleanUser.FinishInsert(inviterId)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
 			common.ApiErrorT(c, "Email address is already in use")
+			return
+		}
+		if respondOrganizationInvitationError(c, err) {
 			return
 		}
 		common.ApiError(c, err)
@@ -355,6 +389,26 @@ func Register(c *gin.Context) {
 	return
 }
 
+// attachUsersOrganizations 为管理员用户列表补充每个用户所属的组织信息。
+// 查询失败时仅记录日志，不影响用户列表返回。
+func attachUsersOrganizations(users []*model.User) {
+	if len(users) == 0 {
+		return
+	}
+	userIds := make([]int, 0, len(users))
+	for i := range users {
+		userIds = append(userIds, users[i].Id)
+	}
+	briefs, err := model.GetUserOrganizationBriefs(userIds)
+	if err != nil {
+		common.SysLog(common.LogText("Failed to load organizations for %d users: %v", len(users), err))
+		return
+	}
+	for i := range users {
+		users[i].Organization = briefs[users[i].Id]
+	}
+}
+
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
@@ -363,6 +417,7 @@ func GetAllUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	attachUsersOrganizations(users)
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -393,6 +448,7 @@ func SearchUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	attachUsersOrganizations(users)
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -421,6 +477,7 @@ func GetUser(c *gin.Context) {
 		return
 	}
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
+	attachUsersOrganizations([]*model.User{user})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1381,9 +1438,19 @@ func TopUp(c *gin.Context) {
 	}
 	quota, err := model.Redeem(req.Key, id)
 	if err != nil {
+		logger.LogError(c, common.LogText("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
+		if errors.Is(err, model.ErrRedeemOutOfScope) {
+			// 兑换码不属于当前用户的组织、团队或项目范围。
+			common.ApiErrorT(c, "Redemption code is not available for your account")
+			return
+		}
+		if errors.Is(err, model.ErrRedeemAlreadyUsed) {
+			// 兑换码已被兑换，无法再次兑换。
+			common.ApiErrorT(c, "This redemption code has already been used and cannot be redeemed again")
+			return
+		}
 		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
 		common.ApiErrorT(c, "Redemption failed, please try again later")
-		logger.LogError(c, common.LogText("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

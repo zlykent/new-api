@@ -72,7 +72,8 @@ export function DataTableBulkActions<TData>({
   const selectedModels = selectedRows.map((row) => row.original as Model)
   // 包含非管理员不可管理的公共模型时，禁止批量变更操作。
   const hasUnmanageableSelection = selectedModels.some(
-    (model) => model.id > 0 && !canManageResourceScope(model.owner_scope, isAdmin)
+    (model) =>
+      model.id > 0 && !canManageResourceScope(model.owner_scope, isAdmin)
   )
   const mutateDisabled = hasMissingMetadata || hasUnmanageableSelection
 
@@ -128,44 +129,49 @@ export function DataTableBulkActions<TData>({
             </TooltipContent>
           </Tooltip>
         )}
-        <Button
-          variant='outline'
-          size='icon'
-          className='size-8'
-          disabled={mutateDisabled}
-          title={t(
-            hasMissingMetadata
-              ? 'Add metadata to all selected models first.'
-              : 'Change vendor'
-          )}
-          aria-label={t('Change vendor')}
-          onClick={() =>
-            setVendorOperation({ action: 'assign', model_ids: selectedIds })
-          }
-        >
-          <Building2 />
-        </Button>
-        <Button
-          variant='outline'
-          size='icon'
-          className='size-8'
-          disabled={mutateDisabled}
-          title={t(
-            hasMissingMetadata
-              ? 'Add metadata to all selected models first.'
-              : 'Clear vendor'
-          )}
-          aria-label={t('Clear vendor')}
-          onClick={() =>
-            setVendorOperation({
-              action: 'assign',
-              model_ids: selectedIds,
-              target_vendor_id: 0,
-            })
-          }
-        >
-          <Unlink />
-        </Button>
+        {/* 批量变更供应商走全局管理接口，非全局管理员不展示。 */}
+        {isAdmin && (
+          <>
+            <Button
+              variant='outline'
+              size='icon'
+              className='size-8'
+              disabled={mutateDisabled}
+              title={t(
+                hasMissingMetadata
+                  ? 'Add metadata to all selected models first.'
+                  : 'Change vendor'
+              )}
+              aria-label={t('Change vendor')}
+              onClick={() =>
+                setVendorOperation({ action: 'assign', model_ids: selectedIds })
+              }
+            >
+              <Building2 />
+            </Button>
+            <Button
+              variant='outline'
+              size='icon'
+              className='size-8'
+              disabled={mutateDisabled}
+              title={t(
+                hasMissingMetadata
+                  ? 'Add metadata to all selected models first.'
+                  : 'Clear vendor'
+              )}
+              aria-label={t('Clear vendor')}
+              onClick={() =>
+                setVendorOperation({
+                  action: 'assign',
+                  model_ids: selectedIds,
+                  target_vendor_id: 0,
+                })
+              }
+            >
+              <Unlink />
+            </Button>
+          </>
+        )}
         <Tooltip>
           <TooltipTrigger
             render={

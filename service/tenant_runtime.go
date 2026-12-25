@@ -22,7 +22,9 @@ func (e *TenantAccessError) Error() string {
 }
 
 // LoadTenantContextForRequest loads the organization, team and project attached
-// to a token, resets due budgets and checks blocking and budget rules.
+// to a token, resets due budget windows and checks blocking rules.
+// Tenant budgets are charged through the quota pool, so spend limits are not
+// enforced here.
 // It returns (nil, nil) when the token has no tenant attachment.
 func LoadTenantContextForRequest(token *model.Token) (*model.TenantContext, *TenantAccessError) {
 	if token != nil && token.UserId == 0 && token.TeamId <= 0 && token.OrganizationId <= 0 {
@@ -90,42 +92,7 @@ func LoadTenantContextForRequest(token *model.Token) (*model.TenantContext, *Ten
 
 	applyTenantBudgetResets(tenant, common.GetTimestamp())
 
-	if tenant.Organization != nil && tenant.Organization.BudgetExceeded() {
-		return nil, &TenantAccessError{StatusCode: http.StatusForbidden, MessageKey: i18n.MsgAuthOrganizationBudgetExceeded}
-	}
-	if tenant.Team != nil && tenant.Team.BudgetExceeded() {
-		return nil, &TenantAccessError{StatusCode: http.StatusForbidden, MessageKey: i18n.MsgAuthTeamBudgetExceeded}
-	}
-	if tenant.Project != nil && tenant.Project.BudgetExceeded() {
-		return nil, &TenantAccessError{StatusCode: http.StatusForbidden, MessageKey: i18n.MsgAuthProjectBudgetExceeded}
-	}
-	if budgetKey := memberBudgetExceededMessage(tenant); budgetKey != "" {
-		return nil, &TenantAccessError{StatusCode: http.StatusForbidden, MessageKey: budgetKey}
-	}
 	return tenant, nil
-}
-
-// memberBudgetExceededMessage 返回各层级成员预算超限时对应的 i18n 消息 key。
-func memberBudgetExceededMessage(tenant *model.TenantContext) string {
-	if tenant == nil {
-		return ""
-	}
-	if tenant.Member != nil {
-		limit := tenant.Member.MaxBudgetInTeam
-		if limit < 0 && tenant.Team != nil {
-			limit = tenant.Team.TeamMemberBudget
-		}
-		if limit >= 0 && tenant.Member.Spend >= limit {
-			return i18n.MsgAuthTeamMemberBudgetExceeded
-		}
-	}
-	if tenant.OrganizationMember != nil && tenant.OrganizationMember.MaxBudget >= 0 && tenant.OrganizationMember.Spend >= tenant.OrganizationMember.MaxBudget {
-		return i18n.MsgAuthOrganizationMemberBudgetExceeded
-	}
-	if tenant.ProjectMember != nil && tenant.ProjectMember.MaxBudget >= 0 && tenant.ProjectMember.Spend >= tenant.ProjectMember.MaxBudget {
-		return i18n.MsgAuthProjectMemberBudgetExceeded
-	}
-	return ""
 }
 
 // applyTenantBudgetResets lazily starts or rolls over budgets that have a

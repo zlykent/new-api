@@ -28,12 +28,13 @@ import { afterEach, describe, expect, test } from 'vitest'
 import type { Redemption } from '../../types'
 
 const i18n = (await import('i18next')).default
-const { QueryClient, QueryClientProvider } = await import(
-  '@tanstack/react-query'
-)
+const { QueryClient, QueryClientProvider } =
+  await import('@tanstack/react-query')
 const { I18nextProvider, initReactI18next } = await import('react-i18next')
 const { Toaster, toast } = await import('sonner')
 const { api } = await import('@/lib/api')
+const { ROLE } = await import('@/lib/roles')
+const { useAuthStore } = await import('@/stores/auth-store')
 const { useSystemConfigStore } = await import('@/stores/system-config-store')
 const { RedemptionsProvider } = await import('../redemptions-provider')
 const { RedemptionsMutateDrawer } = await import('../redemptions-mutate-drawer')
@@ -55,6 +56,7 @@ await i18n.use(initReactI18next).init({
 type ApiMethod = (url: string, data?: unknown) => Promise<{ data: unknown }>
 type MockableApi = {
   get: ApiMethod
+  post: ApiMethod
   put: ApiMethod
 }
 type RenderedDrawer = {
@@ -67,6 +69,7 @@ type CurrencyFixture = {
 
 const apiClient = api as unknown as MockableApi
 const originalGet = apiClient.get
+const originalPost = apiClient.post
 const originalPut = apiClient.put
 const originalConsoleLog = Reflect.get(console, 'log')
 let renderedDrawer: RenderedDrawer | null = null
@@ -97,7 +100,7 @@ function deferred<T>() {
   return { promise, reject, resolve }
 }
 
-function drawerTree(currentRow: Redemption, open = true) {
+function drawerTree(currentRow?: Redemption, open = true) {
   if (!queryClient) {
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -120,7 +123,7 @@ function drawerTree(currentRow: Redemption, open = true) {
 }
 
 async function renderDrawer(
-  currentRow: Redemption,
+  currentRow?: Redemption,
   currency: CurrencyFixture = {
     quotaDisplayType: 'USD',
     usdExchangeRate: 1,
@@ -193,6 +196,7 @@ async function waitForLoadedForm(): Promise<void> {
 
 afterEach(() => {
   apiClient.get = originalGet
+  apiClient.post = originalPost
   apiClient.put = originalPut
   Reflect.set(console, 'log', originalConsoleLog)
   toast.dismiss()
@@ -200,6 +204,7 @@ afterEach(() => {
   renderedDrawer = null
   queryClient?.clear()
   queryClient = null
+  useAuthStore.getState().auth.reset()
 })
 
 describe('redemption drawer', () => {
@@ -392,5 +397,47 @@ describe('redemption drawer', () => {
 
     expect(updates[0]?.id).toBe(2)
     expect(updates[0]?.quota).toBe(1000001)
+  })
+
+  test('binds a new redemption code to the organization admin organization', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 9,
+      username: 'org-admin',
+      role: ROLE.USER,
+      organization: {
+        id: 5,
+        name: 'acme',
+        display_name: 'Acme Org',
+        role: 'org_admin',
+      },
+    })
+    const creates: Array<Record<string, unknown>> = []
+    apiClient.get = async () => ({
+      data: {
+        success: true,
+        data: { page: 1, page_size: 100, total: 0, items: [] },
+      },
+    })
+    apiClient.post = async (_url, data) => {
+      creates.push(data as Record<string, unknown>)
+      return { data: { success: true, data: ['new-key'] } }
+    }
+
+    await renderDrawer()
+    await waitForLoadedForm()
+
+    expect(
+      screen.queryByRole('combobox', { name: 'Organization' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('combobox', { name: 'Resource scope' })
+    ).toHaveValue('Organization')
+
+    submitForm()
+    await waitFor(() => expect(creates).toHaveLength(1))
+    expect(creates[0]).toMatchObject({
+      owner_scope: 'organization',
+      owner_id: 5,
+    })
   })
 })

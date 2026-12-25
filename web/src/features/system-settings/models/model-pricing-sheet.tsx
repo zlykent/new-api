@@ -62,6 +62,8 @@ import {
 } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
+  modelPricingScopeKey,
+  normalizeModelPricingScope,
   previewModelPricing,
   previewModelPricingConversion,
   type ModelPricingPluginVariant,
@@ -71,7 +73,11 @@ import {
   isValidPricingCurrency,
   USD_PRICING_CURRENCY,
 } from '@/features/model-pricing/currency'
-import { pricingFromDraft, pricingRow } from '@/features/model-pricing/pricing'
+import {
+  pricingFromDraft,
+  pricingRow,
+  type PricingValues,
+} from '@/features/model-pricing/pricing'
 import { PricingAmountInput } from '@/features/model-pricing/pricing-amount-input'
 import {
   PricingConversionDialog,
@@ -125,6 +131,8 @@ type ModelPricingSheetProps = {
   isSaving?: boolean
   usageSchema?: BillingUsageSchema
   pluginVariants?: ModelPricingPluginVariant[]
+  ownerScope?: string | null
+  ownerId?: number | null
   onDirtyChange?: (dirty: boolean) => void
   scrollHeader?: ReactNode
 }
@@ -155,6 +163,8 @@ export const ModelPricingSheet = forwardRef<
     isSaving,
     usageSchema,
     pluginVariants,
+    ownerScope,
+    ownerId,
     onDirtyChange,
     scrollHeader,
   },
@@ -179,6 +189,8 @@ export const ModelPricingSheet = forwardRef<
           editData={editData}
           usageSchema={usageSchema}
           pluginVariants={pluginVariants}
+          ownerScope={ownerScope}
+          ownerId={ownerId}
           onDirtyChange={onDirtyChange}
           scrollHeader={scrollHeader}
           onSave={onSave}
@@ -201,6 +213,8 @@ export const ModelPricingEditorPanel = forwardRef<
     isSaving,
     usageSchema,
     pluginVariants,
+    ownerScope,
+    ownerId,
     onDirtyChange,
     embedded = false,
     scrollHeader,
@@ -208,6 +222,11 @@ export const ModelPricingEditorPanel = forwardRef<
   ref
 ) {
   const { t } = useTranslation()
+  const pricingScope = useMemo(
+    () => normalizeModelPricingScope({ ownerScope, ownerId }),
+    [ownerScope, ownerId]
+  )
+  const pricingScopeKey = modelPricingScopeKey(pricingScope)
   const promptPriceId = useId()
   const formElementRef = useRef<HTMLFormElement>(null)
   const currencyConfig = useSystemConfigStore((state) => state.config.currency)
@@ -235,7 +254,8 @@ export const ModelPricingEditorPanel = forwardRef<
   const [conversionPreview, setConversionPreview] =
     useState<PricingConversionPreview | null>(null)
   const conversion = useMutation({
-    mutationFn: previewModelPricingConversion,
+    mutationFn: (request: { model_name: string; pricing: PricingValues }) =>
+      previewModelPricingConversion(request, pricingScope),
     meta: { errorToast: false },
   })
   const [requestRuleExpr, setRequestRuleExpr] = useState('')
@@ -300,8 +320,13 @@ export const ModelPricingEditorPanel = forwardRef<
   }
   const debouncedPreviewRequest = useDebounce(previewRequest, 250)
   const pricePreview = useQuery({
-    queryKey: ['model-pricing-preview', debouncedPreviewRequest],
-    queryFn: () => previewModelPricing(JSON.parse(debouncedPreviewRequest)),
+    queryKey: [
+      'model-pricing-preview',
+      pricingScopeKey,
+      debouncedPreviewRequest,
+    ],
+    queryFn: () =>
+      previewModelPricing(JSON.parse(debouncedPreviewRequest), pricingScope),
     enabled:
       Boolean(debouncedPreviewRequest) &&
       debouncedPreviewRequest === previewRequest,

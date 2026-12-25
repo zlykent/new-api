@@ -236,6 +236,7 @@ type modelListPolicy struct {
 	acceptUnsetPrice bool
 	limited          bool
 	models           map[string]bool
+	tenant           *model.TenantContext
 }
 
 func requestModelListPolicy(c *gin.Context) modelListPolicy {
@@ -251,10 +252,12 @@ func requestModelListPolicy(c *gin.Context) modelListPolicy {
 	}
 
 	limits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+	tenant, _ := common.GetContextKeyType[*model.TenantContext](c, constant.ContextKeyTenantInfo)
 	return modelListPolicy{
 		acceptUnsetPrice: acceptUnsetRatioModel,
 		limited:          common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled),
 		models:           limits,
+		tenant:           tenant,
 	}
 }
 
@@ -262,7 +265,7 @@ func (p modelListPolicy) allows(name string) bool {
 	if p.limited && !p.models[name] && !p.models[ratio_setting.RoutingMatchModelName(name)] {
 		return false
 	}
-	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
+	return p.acceptUnsetPrice || helper.HasModelBillingConfigForTenant(p.tenant, name)
 }
 
 func ListModels(c *gin.Context, modelType int) {

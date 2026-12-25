@@ -42,6 +42,7 @@ import {
 } from '../constants'
 import { getTenantDisplayName } from '../lib/tenant-display'
 import type { Organization } from '../types'
+import { OrganizationInvitationsDialog } from './organization-invitations-dialog'
 import { OrganizationMembersDialog } from './organization-members-dialog'
 import { OrganizationMembersPage } from './organization-members-page'
 import { OrganizationMutateDrawer } from './organization-mutate-drawer'
@@ -80,6 +81,8 @@ function OrganizationManagementPage() {
     undefined
   )
   const [membersTarget, setMembersTarget] = useState<Organization | null>(null)
+  const [invitationsTarget, setInvitationsTarget] =
+    useState<Organization | null>(null)
   const [tokensTarget, setTokensTarget] = useState<Organization | null>(null)
   const [quotaTarget, setQuotaTarget] = useState<Organization | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Organization | null>(null)
@@ -139,6 +142,7 @@ function OrganizationManagementPage() {
       setDrawerOpen(true)
     },
     onMembers: (organization) => setMembersTarget(organization),
+    onInvitations: (organization) => setInvitationsTarget(organization),
     onTokens: (organization) => setTokensTarget(organization),
     onQuota: (organization) => setQuotaTarget(organization),
     onDelete: (organization) => setDeleteTarget(organization),
@@ -239,6 +243,14 @@ function OrganizationManagementPage() {
         }}
         organization={membersTarget}
         onChanged={triggerRefresh}
+      />
+
+      <OrganizationInvitationsDialog
+        open={Boolean(invitationsTarget)}
+        onOpenChange={(open) => {
+          if (!open) setInvitationsTarget(null)
+        }}
+        organization={invitationsTarget}
       />
 
       <OrganizationTokensDialog

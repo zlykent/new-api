@@ -649,15 +649,16 @@ export function ChannelMutateDrawer({
   // Watch values once for conditional fields and configuration indicators.
   const formValues = form.watch()
   const ownerScope = formValues.owner_scope
-  const defaultScope = useDefaultResourceScope()
+  const defaultResourceScope = useDefaultResourceScope()
   // 新建渠道时应用非全局管理员可用的默认归属范围，选定服务商后再写入。
   useApplyDefaultResourceScope({
     active: open && !isEditing && !showProviderPicker,
-    defaultScope,
+    defaultScope: defaultResourceScope.scope,
+    defaultOwnerId: defaultResourceScope.ownerId,
     scope: ownerScope,
-    onApply: (nextScope) => {
+    onApply: (nextScope, nextOwnerId) => {
       form.setValue('owner_scope', nextScope, { shouldDirty: false })
-      form.setValue('owner_id', 0, { shouldDirty: false })
+      form.setValue('owner_id', nextOwnerId, { shouldDirty: false })
     },
   })
   const multiKeyMode = formValues.multi_key_mode

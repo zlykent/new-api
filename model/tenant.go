@@ -66,7 +66,11 @@ type TenantPolicy struct {
 	ModelTpmLimits    ModelLimitMap `json:"model_tpm_limits" gorm:"type:text"`
 	CustomParams      JSONObject    `json:"custom_params" gorm:"type:text"`
 	ModelCustomParams JSONObject    `json:"model_custom_params" gorm:"type:text"`
-	Remark            string        `json:"remark" gorm:"type:text"`
+	// OwnModelCustomParams 记录组织/团队/项目管理员在模型页为公共模型保存的自定义参数，与父级分配的 ModelCustomParams 相互独立。
+	OwnModelCustomParams JSONObject `json:"own_model_custom_params" gorm:"type:text"`
+	// ModelPricing 按模型名保存归属本组织/团队/项目自身的计费配置，命中时覆盖公共定价。
+	ModelPricing JSONObject `json:"model_pricing,omitempty" gorm:"type:text"`
+	Remark       string     `json:"remark" gorm:"type:text"`
 }
 
 func (p *TenantPolicy) IsBlocked() bool {
@@ -408,6 +412,58 @@ func GetUserOrganizationMembership(userId int) (*OrganizationMember, error) {
 	return &member, nil
 }
 
+// UserOrganizationBrief 是管理员用户列表展示的组织简要信息。
+type UserOrganizationBrief struct {
+	Id          int    `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+}
+
+// GetUserOrganizationBriefs 批量返回用户所属组织的简要信息，不存在的用户或已删除的组织会被忽略。
+func GetUserOrganizationBriefs(userIds []int) (map[int]*UserOrganizationBrief, error) {
+	briefs := make(map[int]*UserOrganizationBrief)
+	if len(userIds) == 0 {
+		return briefs, nil
+	}
+	var members []OrganizationMember
+	if err := DB.Where("user_id IN ?", userIds).Order("id asc").Find(&members).Error; err != nil {
+		return nil, err
+	}
+	if len(members) == 0 {
+		return briefs, nil
+	}
+	orgIds := make([]int, 0, len(members))
+	for i := range members {
+		orgIds = append(orgIds, members[i].OrganizationId)
+	}
+	var orgs []Organization
+	if err := DB.Where("id IN ?", orgIds).Find(&orgs).Error; err != nil {
+		return nil, err
+	}
+	orgById := make(map[int]*Organization, len(orgs))
+	for i := range orgs {
+		orgById[orgs[i].Id] = &orgs[i]
+	}
+	for i := range members {
+		member := &members[i]
+		if _, exists := briefs[member.UserId]; exists {
+			continue
+		}
+		org, ok := orgById[member.OrganizationId]
+		if !ok {
+			continue
+		}
+		briefs[member.UserId] = &UserOrganizationBrief{
+			Id:          org.Id,
+			Name:        org.Name,
+			DisplayName: org.DisplayName,
+			Role:        member.Role,
+		}
+	}
+	return briefs, nil
+}
+
 // CreateOrganizationMember 在事务内锁定用户行后创建组织成员，保证并发添加时一个用户最多只归属一个组织。
 // 用户已是同一组织成员返回 ErrOrganizationMemberAlreadyExists，已归属其他组织返回 ErrUserBelongsToAnotherOrganization。
 func CreateOrganizationMember(member *OrganizationMember, budget int64) error {
@@ -490,6 +546,9 @@ func DeleteOrganization(organizationId int) error {
 			return err
 		}
 		if err := tx.Where("organization_id = ?", org.Id).Delete(&OrganizationMember{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("organization_id = ?", org.Id).Delete(&OrganizationInvitation{}).Error; err != nil {
 			return err
 		}
 		return tx.Delete(&org).Error
@@ -842,6 +901,45 @@ func RemoveOrganizationMember(organizationId int, userId int) (int64, error) {
 		}
 	}
 	return int64(len(tokens)), nil
+}
+
+// deleteUserTenantMembershipsTx 删除用户在所有组织、团队和项目中的成员关系，
+// 并回收分配给这些成员账户的租户额度。用户拥有的团队和项目保持不变。
+func deleteUserTenantMembershipsTx(tx *gorm.DB, userId int) error {
+	var orgMembers []OrganizationMember
+	if err := tx.Where("user_id = ?", userId).Find(&orgMembers).Error; err != nil {
+		return err
+	}
+	for i := range orgMembers {
+		if _, err := ReclaimAllTenantQuotaForAccountTx(tx, TenantQuotaTargetOrganizationMember, orgMembers[i].Id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Where("user_id = ?", userId).Delete(&OrganizationMember{}).Error; err != nil {
+		return err
+	}
+	var teamMembers []TeamMember
+	if err := tx.Where("user_id = ?", userId).Find(&teamMembers).Error; err != nil {
+		return err
+	}
+	for i := range teamMembers {
+		if _, err := ReclaimAllTenantQuotaForAccountTx(tx, TenantQuotaTargetTeamMember, teamMembers[i].Id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Where("user_id = ?", userId).Delete(&TeamMember{}).Error; err != nil {
+		return err
+	}
+	var projectMembers []ProjectMember
+	if err := tx.Where("user_id = ?", userId).Find(&projectMembers).Error; err != nil {
+		return err
+	}
+	for i := range projectMembers {
+		if _, err := ReclaimAllTenantQuotaForAccountTx(tx, TenantQuotaTargetProjectMember, projectMembers[i].Id); err != nil {
+			return err
+		}
+	}
+	return tx.Where("user_id = ?", userId).Delete(&ProjectMember{}).Error
 }
 
 // RemoveTeamMember deletes the membership and soft-deletes the keys the member

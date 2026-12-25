@@ -64,14 +64,25 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { modelPricingScopeKey } from '@/features/model-pricing/api'
 import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
+import {
+  updateOrganization,
+  updateProject,
+  updateTeam,
+} from '@/features/tenants/api'
 import { ResourceScopeField } from '@/features/tenants/components/resource-scope-field'
 import {
   isResourceScopeOwnerMissing,
   normalizeResourceScope,
   RESOURCE_SCOPE,
 } from '@/features/tenants/lib/resource-scope'
-import { useDefaultResourceScope } from '@/features/tenants/lib/resource-scope-options'
+import {
+  useDefaultResourceScope,
+  useDefaultResourceScopeTarget,
+  useIsGlobalAdmin,
+} from '@/features/tenants/lib/resource-scope-options'
+import type { ApiResponse, JSONObject } from '@/features/tenants/types'
 import {
   requireServerSuccess,
   createServerError,
@@ -84,6 +95,7 @@ import { modelsQueryKeys, vendorsQueryKeys } from '../../lib'
 import {
   modelFormSchema,
   MODEL_FORM_DEFAULT_VALUES,
+  parseModelInfoObject,
   transformModelToFormDefaults,
   transformFormDataToModelPayload,
   type ModelFormValues,
@@ -109,6 +121,12 @@ export function ModelMutateDrawer(props: {
       : props.currentRow
   const isEditing = Boolean(currentRow?.id)
   const hasModelName = Boolean(currentRow?.model_name)
+  const isAdmin = useIsGlobalAdmin()
+  const isPublicMetadata =
+    Boolean(currentRow?.id) &&
+    normalizeResourceScope(currentRow?.owner_scope) === RESOURCE_SCOPE.PUBLIC
+  // 非全局管理员编辑公共模型时，自定义参数保存到其可管理范围的自有模型参数中，不新建模型记录。
+  const isOverrideMode = !isAdmin && isPublicMetadata
   const [section, setSection] = useState<string>(
     props.initialSection ?? 'metadata'
   )
@@ -122,7 +140,16 @@ export function ModelMutateDrawer(props: {
   )
   const [closeConfirm, setCloseConfirm] = useState(false)
   const loadedKey = useRef('')
-  const defaultScope = useDefaultResourceScope()
+  const defaultResourceScope = useDefaultResourceScope()
+  const defaultScope = defaultResourceScope.scope
+  const defaultOwnerId = defaultResourceScope.ownerId
+  const defaultTarget = useDefaultResourceScopeTarget()
+  // 归属数据加载完成但仍无任何可管理范围时，不允许保存公共模型的自定义参数。
+  const overrideTargetMissing =
+    isOverrideMode &&
+    !defaultTarget.isPending &&
+    (defaultTarget.scope === RESOURCE_SCOPE.PUBLIC ||
+      defaultTarget.ownerId <= 0)
   const form = useForm({
     resolver: zodResolver(modelFormSchema),
     defaultValues: MODEL_FORM_DEFAULT_VALUES,
@@ -147,8 +174,12 @@ export function ModelMutateDrawer(props: {
       }
       return response.data
     },
-    enabled: props.open && isEditing,
+    enabled: props.open && isEditing && !isOverrideMode,
   })
+  // 覆盖模式不请求公共模型详情，改为等待可管理范围数据加载完成。
+  const metadataPending = isOverrideMode
+    ? defaultTarget.isPending
+    : isEditing && modelQuery.isPending
   const savedModel = modelQuery.data ?? currentRow
 
   useEffect(() => {
@@ -176,38 +207,68 @@ export function ModelMutateDrawer(props: {
     const key = currentRow?.id
       ? `metadata:${currentRow.id}`
       : `channel:${currentRow?.model_name ?? ''}`
-    if (loadedKey.current === key || (isEditing && !modelQuery.data)) {
-      // 归属选项异步加载完成后，为新建模型补齐默认归属范围。
+    if (loadedKey.current === key) {
+      // 归属选项异步加载完成后，为新建模型补齐默认归属。
+      const currentScope = normalizeResourceScope(form.getValues('owner_scope'))
       if (
         !isEditing &&
-        loadedKey.current === key &&
         defaultScope !== RESOURCE_SCOPE.PUBLIC &&
-        normalizeResourceScope(form.getValues('owner_scope')) ===
-          RESOURCE_SCOPE.PUBLIC
+        currentScope === RESOURCE_SCOPE.PUBLIC
       ) {
         form.setValue('owner_scope', defaultScope, { shouldDirty: false })
-        form.setValue('owner_id', 0, { shouldDirty: false })
+        form.setValue('owner_id', defaultOwnerId, { shouldDirty: false })
       }
       return
     }
-    form.reset(
-      isEditing && modelQuery.data
-        ? transformModelToFormDefaults(modelQuery.data)
-        : {
-            ...MODEL_FORM_DEFAULT_VALUES,
-            model_name: currentRow?.model_name ?? '',
-            owner_scope: defaultScope,
-            owner_id: 0,
-          }
-    )
+    if (isOverrideMode) {
+      // 等待管理范围加载完成后，用该范围保存的自有模型参数初始化表单。
+      if (
+        defaultTarget.isPending ||
+        defaultTarget.scope === RESOURCE_SCOPE.PUBLIC ||
+        defaultTarget.ownerId <= 0
+      ) {
+        return
+      }
+      const ownParams =
+        defaultTarget.ownModelCustomParams?.[currentRow?.model_name ?? '']
+      form.reset({
+        ...MODEL_FORM_DEFAULT_VALUES,
+        model_name: currentRow?.model_name ?? '',
+        model_info:
+          ownParams && Object.keys(ownParams).length > 0
+            ? JSON.stringify(ownParams, null, 2)
+            : '',
+        owner_scope: defaultTarget.scope,
+        owner_id: defaultTarget.ownerId,
+      })
+      loadedKey.current = key
+      return
+    }
+    if (isEditing) {
+      if (!modelQuery.data) return
+      form.reset(transformModelToFormDefaults(modelQuery.data))
+    } else {
+      form.reset({
+        ...MODEL_FORM_DEFAULT_VALUES,
+        model_name: currentRow?.model_name ?? '',
+        owner_scope: defaultScope,
+        owner_id: defaultOwnerId,
+      })
+    }
     loadedKey.current = key
   }, [
     props.open,
     currentRow,
     isEditing,
+    isOverrideMode,
     modelQuery.data,
     form,
     defaultScope,
+    defaultOwnerId,
+    defaultTarget.isPending,
+    defaultTarget.scope,
+    defaultTarget.ownerId,
+    defaultTarget.ownModelCustomParams,
   ])
 
   const save = useMutation({
@@ -219,6 +280,34 @@ export function ModelMutateDrawer(props: {
           t('Save or discard pricing changes before renaming metadata.')
         )
       }
+      if (isOverrideMode) {
+        // 公共模型的自定义参数保存在当前可管理归属实体的自有模型参数中，不新增模型记录。
+        const modelInfo = parseModelInfoObject(values.model_info) ?? {}
+        const nextParams: JSONObject = {
+          ...defaultTarget.ownModelCustomParams,
+        }
+        if (Object.keys(modelInfo).length > 0) {
+          nextParams[values.model_name] = modelInfo
+        } else {
+          delete nextParams[values.model_name]
+        }
+        const overridePayload = { own_model_custom_params: nextParams }
+        let response: ApiResponse<unknown>
+        if (defaultTarget.scope === RESOURCE_SCOPE.TEAM) {
+          response = await updateTeam(defaultTarget.ownerId, overridePayload)
+        } else if (defaultTarget.scope === RESOURCE_SCOPE.PROJECT) {
+          response = await updateProject(defaultTarget.ownerId, overridePayload)
+        } else {
+          response = await updateOrganization(
+            defaultTarget.ownerId,
+            overridePayload
+          )
+        }
+        if (!response.success) {
+          throw createServerError(response, t('Operation failed'))
+        }
+        return { override: true as const }
+      }
       const payload = transformFormDataToModelPayload(values)
       const response = currentRow?.id
         ? await updateModel({ ...payload, id: currentRow.id })
@@ -226,18 +315,31 @@ export function ModelMutateDrawer(props: {
       if (!response.success) {
         throw createServerError(response, t('Operation failed'))
       }
-      return response
+      return { override: false as const, model: response.data }
     },
-    onSuccess: async (response) => {
+    onSuccess: async (result) => {
       form.reset(form.getValues())
-      if (response.data?.id) {
+      if (result.override) {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: ['tenant-organizations-options'],
+          }),
+          queryClient.invalidateQueries({ queryKey: ['tenant-teams-options'] }),
+          queryClient.invalidateQueries({
+            queryKey: ['tenant-projects-options'],
+          }),
+          queryClient.invalidateQueries({ queryKey: modelsQueryKeys.all }),
+        ])
+        toast.success(t('Model metadata saved'))
+        if (!pricingDirty) props.onOpenChange(false)
+        return
+      }
+      const saved = result.model
+      if (saved?.id) {
         if (!currentRow?.id) {
-          setCreatedModel({ source: props.currentRow, model: response.data })
+          setCreatedModel({ source: props.currentRow, model: saved })
         }
-        queryClient.setQueryData(
-          modelsQueryKeys.detail(response.data.id),
-          response.data
-        )
+        queryClient.setQueryData(modelsQueryKeys.detail(saved.id), saved)
       }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: modelsQueryKeys.all }),
@@ -288,396 +390,440 @@ export function ModelMutateDrawer(props: {
               )}
             </SheetDescription>
           </SheetHeader>
-          <Tabs
-            value={section}
-            onValueChange={(value) => {
-              setSection(value)
-              if (value === 'pricing') setPricingVisited(true)
-            }}
-            className='shrink-0 px-4'
-          >
-            <TabsList className='grid w-full grid-cols-3 group-data-horizontal/tabs:h-auto'>
-              <TabsTrigger
-                value='metadata'
-                className='h-auto min-w-0 whitespace-normal'
-              >
-                {t('Model metadata')}
-              </TabsTrigger>
-              <TabsTrigger
-                value='pricing'
-                disabled={!hasModelName}
-                className='h-auto min-w-0 whitespace-normal'
-              >
-                {t('Pricing')}
-              </TabsTrigger>
-              <TabsTrigger
-                value='connections'
-                disabled={!hasModelName}
-                className='h-auto min-w-0 whitespace-normal'
-              >
-                {t('Channels and groups')}
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
+          {!isOverrideMode && (
+            <Tabs
+              value={section}
+              onValueChange={(value) => {
+                setSection(value)
+                if (value === 'pricing') setPricingVisited(true)
+              }}
+              className='shrink-0 px-4'
+            >
+              <TabsList className='grid w-full grid-cols-3 group-data-horizontal/tabs:h-auto'>
+                <TabsTrigger
+                  value='metadata'
+                  className='h-auto min-w-0 whitespace-normal'
+                >
+                  {t('Model metadata')}
+                </TabsTrigger>
+                <TabsTrigger
+                  value='pricing'
+                  disabled={!hasModelName}
+                  className='h-auto min-w-0 whitespace-normal'
+                >
+                  {t('Pricing')}
+                </TabsTrigger>
+                <TabsTrigger
+                  value='connections'
+                  disabled={!hasModelName}
+                  className='h-auto min-w-0 whitespace-normal'
+                >
+                  {t('Channels and groups')}
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          )}
           {props.open && section === 'metadata' && (
             <>
-              {modelQuery.isError ? (
+              {!isOverrideMode && modelQuery.isError ? (
                 <ErrorState
                   description={modelQuery.error.message}
                   onRetry={() => void modelQuery.refetch()}
                 />
               ) : null}
-              {isEditing && modelQuery.isPending && <LoadingState />}
-              {!modelQuery.isError && !(isEditing && modelQuery.isPending) && (
-                <Form {...form}>
-                  <form
-                    id='model-form'
-                    onSubmit={form.handleSubmit((values) => {
-                      if (
-                        isResourceScopeOwnerMissing(
-                          values.owner_scope,
-                          values.owner_id
-                        )
-                      ) {
-                        toast.error(t('Resource scope owner is required'))
-                        return
-                      }
-                      save.mutate(values)
-                    })}
-                    className={sideDrawerFormClassName()}
-                  >
-                    {/* Basic Information */}
-                    <SideDrawerSection>
-                      <h3 className='text-sm font-semibold'>
-                        {t('Basic Information')}
-                      </h3>
-
-                      <FormField
-                        control={form.control}
-                        name='model_name'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel required>{t('Model Name')}</FormLabel>
-                            <FormControl>
-                              <Input
-                                placeholder={t('gpt-4, claude-3-opus, etc.')}
-                                {...field}
-                              />
-                            </FormControl>
-                            <FormDescription>
-                              {t('The unique identifier for this model')}
-                              {isEditing &&
-                                form.watch('model_name') !==
-                                  currentRow?.model_name && (
-                                  <span className='text-warning mt-1 block'>
-                                    {t(
-                                      'Renaming metadata does not rename channel models or move pricing. Existing prices stay with the original model name.'
-                                    )}
-                                  </span>
-                                )}
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      <FormField
-                        control={form.control}
-                        name='description'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Description')}</FormLabel>
-                            <FormControl>
-                              <Textarea
-                                placeholder={t('Describe this model...')}
-                                rows={3}
-                                {...field}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      <FormField
-                        control={form.control}
-                        name='icon'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Icon')}</FormLabel>
-                            <FormControl>
-                              <LobeIconField
-                                key={`${currentRow?.id ?? 'new'}-${props.open}`}
-                                value={field.value ?? ''}
-                                onChange={field.onChange}
-                                allowInheritance
-                                inheritedIcon={selectedVendor?.icon}
-                                inheritedName={selectedVendor?.name}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      <FormField
-                        control={form.control}
-                        name='vendor_id'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Vendor')}</FormLabel>
-                            <FormControl>
-                              <Combobox
-                                options={vendors.map((vendor) => ({
-                                  value: String(vendor.id),
-                                  label: vendor.name,
-                                }))}
-                                onValueChange={(value) =>
-                                  field.onChange(
-                                    value ? Number.parseInt(value) : 0
-                                  )
-                                }
-                                value={field.value ? String(field.value) : null}
-                                className='w-full'
-                                placeholder={t('Select vendor')}
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      <FormField
-                        control={form.control}
-                        name='tags'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Tags')}</FormLabel>
-                            <FormControl>
-                              <TagInput
-                                value={field.value || []}
-                                onChange={field.onChange}
-                                placeholder={t('Add tags...')}
-                              />
-                            </FormControl>
-                            <FormDescription>
-                              {t('Press Enter or comma to add tags')}
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-
-                      <ResourceScopeField
-                        scope={form.watch('owner_scope')}
-                        ownerId={form.watch('owner_id')}
-                        onScopeChange={(nextScope) =>
-                          form.setValue('owner_scope', nextScope, {
-                            shouldDirty: true,
-                            shouldValidate: true,
-                          })
-                        }
-                        onOwnerIdChange={(ownerId) =>
-                          form.setValue('owner_id', ownerId, {
-                            shouldDirty: true,
-                            shouldValidate: true,
-                          })
-                        }
-                        idPrefix='model-scope'
-                      />
-                    </SideDrawerSection>
-
-                    {/* Matching Configuration */}
-                    <SideDrawerSection>
-                      <h3 className='text-sm font-semibold'>
-                        {t('Matching Rules')}
-                      </h3>
-
-                      <FormField
-                        control={form.control}
-                        name='name_rule'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Name Rule')}</FormLabel>
-                            <FormControl>
-                              <RadioGroup
-                                onValueChange={(value) =>
-                                  field.onChange(Number.parseInt(value))
-                                }
-                                value={String(field.value)}
-                                className='grid grid-cols-2 gap-4'
-                              >
-                                {getNameRuleOptions(t).map((option) => (
-                                  <div
-                                    key={option.value}
-                                    className='flex items-center space-x-2'
-                                  >
-                                    <RadioGroupItem
-                                      value={String(option.value)}
-                                      id={`rule-${option.value}`}
-                                    />
-                                    <Label
-                                      htmlFor={`rule-${option.value}`}
-                                      className='cursor-pointer font-normal'
-                                    >
-                                      {option.label}
-                                    </Label>
-                                  </div>
-                                ))}
-                              </RadioGroup>
-                            </FormControl>
-                            <FormDescription>
-                              {t(
-                                'Matching rules apply to metadata. Pricing is configured for each concrete model.'
-                              )}
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </SideDrawerSection>
-
-                    {/* Endpoints Configuration */}
-                    <SideDrawerSection>
-                      <div className='flex items-center justify-between'>
-                        <h3 className='text-sm font-semibold'>
-                          {t('Endpoints')}
-                        </h3>
-                        <Combobox
-                          options={Object.keys(ENDPOINT_TEMPLATES).map(
-                            (key) => ({ value: key, label: key })
-                          )}
-                          onValueChange={(value: string | null) => {
-                            if (value) handleFillEndpointTemplate(value)
-                          }}
-                          className='w-[200px]'
-                          placeholder={t('Load template...')}
-                          aria-label={t('Load template...')}
-                        />
-                      </div>
-
-                      <FormField
-                        control={form.control}
-                        name='endpoints'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Endpoint Configuration')}</FormLabel>
-                            <FormControl>
-                              <JsonEditor
-                                value={field.value || ''}
-                                onChange={field.onChange}
-                                keyPlaceholder='endpoint_type'
-                                valuePlaceholder='{"path": "/v1/...", "method": "POST"}'
-                                keyLabel='Endpoint Type'
-                                valueLabel='Configuration'
-                                valueType='any'
-                                emptyMessage={t(
-                                  'No endpoints configured. Switch to JSON mode or add rows to define endpoints.'
-                                )}
-                              />
-                            </FormControl>
-                            <FormDescription>
-                              {t(
-                                'Define API endpoints for this model (JSON format)'
-                              )}
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </SideDrawerSection>
-
-                    {/* Model Information */}
-                    <SideDrawerSection>
-                      <h3 className='text-sm font-semibold'>
-                        {t('Model information')}
-                      </h3>
-
-                      <FormField
-                        control={form.control}
-                        name='model_info'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>{t('Custom model info')}</FormLabel>
-                            <FormControl>
-                              <JsonCodeEditor
-                                value={field.value || ''}
-                                onChange={field.onChange}
-                                ariaLabel={t('Custom model info')}
-                                placeholder='{"key": "value"}'
-                                heightClassName='h-56 min-h-56 max-h-56'
-                              />
-                            </FormControl>
-                            <FormDescription>
-                              {t(
-                                'Custom metadata returned by the model info endpoints (/api/model/info and /v1/model/info). Organization, team, and project custom params override keys with the same name.'
-                              )}
-                            </FormDescription>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                    </SideDrawerSection>
-
-                    {/* Status & Sync */}
-                    <SideDrawerSection>
-                      <h3 className='text-sm font-semibold'>
-                        {t('Status & Sync')}
-                      </h3>
-
-                      <FormField
-                        control={form.control}
-                        name='status'
-                        render={({ field }) => (
-                          <FormItem className={sideDrawerSwitchItemClassName()}>
-                            <div className='flex flex-col gap-0.5'>
-                              <FormLabel className='text-base'>
-                                {t('Model square visibility')}
-                              </FormLabel>
-                              <FormDescription>
-                                {t(
-                                  'Allow listing when a channel is available and the user has group access. This does not change API access.'
-                                )}
-                              </FormDescription>
-                            </div>
-                            <FormControl>
-                              <Switch
-                                checked={field.value}
-                                onCheckedChange={field.onChange}
-                              />
-                            </FormControl>
-                          </FormItem>
-                        )}
-                      />
-
-                      <FormField
-                        control={form.control}
-                        name='sync_official'
-                        render={({ field }) => (
-                          <FormItem className={sideDrawerSwitchItemClassName()}>
-                            <div className='flex flex-col gap-0.5'>
-                              <FormLabel className='text-base'>
-                                {t('Allow metadata sync')}
-                              </FormLabel>
-                              <FormDescription>
-                                {t(
-                                  'Allows selected fields to be overwritten after a sync preview. No automatic synchronization.'
-                                )}
-                              </FormDescription>
-                            </div>
-                            <FormControl>
-                              <Switch
-                                checked={field.value}
-                                onCheckedChange={field.onChange}
-                              />
-                            </FormControl>
-                          </FormItem>
-                        )}
-                      />
-                    </SideDrawerSection>
-                  </form>
-                </Form>
+              {isOverrideMode && overrideTargetMissing && (
+                <div className='px-4 py-2'>
+                  <Alert variant='destructive'>
+                    <AlertDescription>
+                      {t(
+                        'No managed organization, team, or project is available to save custom parameters for this public model.'
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                </div>
               )}
+              {metadataPending && <LoadingState />}
+              {!modelQuery.isError &&
+                !metadataPending &&
+                !overrideTargetMissing && (
+                  <Form {...form}>
+                    <form
+                      id='model-form'
+                      onSubmit={form.handleSubmit((values) => {
+                        if (
+                          isResourceScopeOwnerMissing(
+                            values.owner_scope,
+                            values.owner_id
+                          )
+                        ) {
+                          toast.error(t('Resource scope owner is required'))
+                          return
+                        }
+                        save.mutate(values)
+                      })}
+                      className={sideDrawerFormClassName()}
+                    >
+                      {isOverrideMode && (
+                        <Alert>
+                          <AlertDescription>
+                            {t(
+                              'Editing this public model saves an override in your managed scope. Overrides closer to the user take precedence.'
+                            )}
+                          </AlertDescription>
+                        </Alert>
+                      )}
+                      {!isOverrideMode && (
+                        <>
+                          {/* Basic Information */}
+                          <SideDrawerSection>
+                            <h3 className='text-sm font-semibold'>
+                              {t('Basic Information')}
+                            </h3>
+
+                            <FormField
+                              control={form.control}
+                              name='model_name'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel required>
+                                    {t('Model Name')}
+                                  </FormLabel>
+                                  <FormControl>
+                                    <Input
+                                      placeholder={t(
+                                        'gpt-4, claude-3-opus, etc.'
+                                      )}
+                                      {...field}
+                                    />
+                                  </FormControl>
+                                  <FormDescription>
+                                    {t('The unique identifier for this model')}
+                                    {isEditing &&
+                                      form.watch('model_name') !==
+                                        currentRow?.model_name && (
+                                        <span className='text-warning mt-1 block'>
+                                          {t(
+                                            'Renaming metadata does not rename channel models or move pricing. Existing prices stay with the original model name.'
+                                          )}
+                                        </span>
+                                      )}
+                                  </FormDescription>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='description'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>{t('Description')}</FormLabel>
+                                  <FormControl>
+                                    <Textarea
+                                      placeholder={t('Describe this model...')}
+                                      rows={3}
+                                      {...field}
+                                    />
+                                  </FormControl>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='icon'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>{t('Icon')}</FormLabel>
+                                  <FormControl>
+                                    <LobeIconField
+                                      key={`${currentRow?.id ?? 'new'}-${props.open}`}
+                                      value={field.value ?? ''}
+                                      onChange={field.onChange}
+                                      allowInheritance
+                                      inheritedIcon={selectedVendor?.icon}
+                                      inheritedName={selectedVendor?.name}
+                                    />
+                                  </FormControl>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='vendor_id'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>{t('Vendor')}</FormLabel>
+                                  <FormControl>
+                                    <Combobox
+                                      options={vendors.map((vendor) => ({
+                                        value: String(vendor.id),
+                                        label: vendor.name,
+                                      }))}
+                                      onValueChange={(value) =>
+                                        field.onChange(
+                                          value ? Number.parseInt(value) : 0
+                                        )
+                                      }
+                                      value={
+                                        field.value ? String(field.value) : null
+                                      }
+                                      className='w-full'
+                                      placeholder={t('Select vendor')}
+                                    />
+                                  </FormControl>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='tags'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>{t('Tags')}</FormLabel>
+                                  <FormControl>
+                                    <TagInput
+                                      value={field.value || []}
+                                      onChange={field.onChange}
+                                      placeholder={t('Add tags...')}
+                                    />
+                                  </FormControl>
+                                  <FormDescription>
+                                    {t('Press Enter or comma to add tags')}
+                                  </FormDescription>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+
+                            <ResourceScopeField
+                              scope={form.watch('owner_scope')}
+                              ownerId={form.watch('owner_id')}
+                              onScopeChange={(nextScope) =>
+                                form.setValue('owner_scope', nextScope, {
+                                  shouldDirty: true,
+                                  shouldValidate: true,
+                                })
+                              }
+                              onOwnerIdChange={(ownerId) =>
+                                form.setValue('owner_id', ownerId, {
+                                  shouldDirty: true,
+                                  shouldValidate: true,
+                                })
+                              }
+                              idPrefix='model-scope'
+                            />
+                          </SideDrawerSection>
+
+                          {/* Matching Configuration */}
+                          <SideDrawerSection>
+                            <h3 className='text-sm font-semibold'>
+                              {t('Matching Rules')}
+                            </h3>
+
+                            <FormField
+                              control={form.control}
+                              name='name_rule'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>{t('Name Rule')}</FormLabel>
+                                  <FormControl>
+                                    <RadioGroup
+                                      onValueChange={(value) =>
+                                        field.onChange(Number.parseInt(value))
+                                      }
+                                      value={String(field.value)}
+                                      className='grid grid-cols-2 gap-4'
+                                    >
+                                      {getNameRuleOptions(t).map((option) => (
+                                        <div
+                                          key={option.value}
+                                          className='flex items-center space-x-2'
+                                        >
+                                          <RadioGroupItem
+                                            value={String(option.value)}
+                                            id={`rule-${option.value}`}
+                                          />
+                                          <Label
+                                            htmlFor={`rule-${option.value}`}
+                                            className='cursor-pointer font-normal'
+                                          >
+                                            {option.label}
+                                          </Label>
+                                        </div>
+                                      ))}
+                                    </RadioGroup>
+                                  </FormControl>
+                                  <FormDescription>
+                                    {t(
+                                      'Matching rules apply to metadata. Pricing is configured for each concrete model.'
+                                    )}
+                                  </FormDescription>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+                          </SideDrawerSection>
+
+                          {/* Endpoints Configuration */}
+                          <SideDrawerSection>
+                            <div className='flex items-center justify-between'>
+                              <h3 className='text-sm font-semibold'>
+                                {t('Endpoints')}
+                              </h3>
+                              <Combobox
+                                options={Object.keys(ENDPOINT_TEMPLATES).map(
+                                  (key) => ({ value: key, label: key })
+                                )}
+                                onValueChange={(value: string | null) => {
+                                  if (value) handleFillEndpointTemplate(value)
+                                }}
+                                className='w-[200px]'
+                                placeholder={t('Load template...')}
+                                aria-label={t('Load template...')}
+                              />
+                            </div>
+
+                            <FormField
+                              control={form.control}
+                              name='endpoints'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>
+                                    {t('Endpoint Configuration')}
+                                  </FormLabel>
+                                  <FormControl>
+                                    <JsonEditor
+                                      value={field.value || ''}
+                                      onChange={field.onChange}
+                                      keyPlaceholder='endpoint_type'
+                                      valuePlaceholder='{"path": "/v1/...", "method": "POST"}'
+                                      keyLabel='Endpoint Type'
+                                      valueLabel='Configuration'
+                                      valueType='any'
+                                      emptyMessage={t(
+                                        'No endpoints configured. Switch to JSON mode or add rows to define endpoints.'
+                                      )}
+                                    />
+                                  </FormControl>
+                                  <FormDescription>
+                                    {t(
+                                      'Define API endpoints for this model (JSON format)'
+                                    )}
+                                  </FormDescription>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+                          </SideDrawerSection>
+                        </>
+                      )}
+
+                      {/* Model Information */}
+                      <SideDrawerSection>
+                        <h3 className='text-sm font-semibold'>
+                          {t('Model information')}
+                        </h3>
+
+                        <FormField
+                          control={form.control}
+                          name='model_info'
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel>{t('Custom model info')}</FormLabel>
+                              <FormControl>
+                                <JsonCodeEditor
+                                  value={field.value || ''}
+                                  onChange={field.onChange}
+                                  ariaLabel={t('Custom model info')}
+                                  placeholder='{"key": "value"}'
+                                  heightClassName='h-56 min-h-56 max-h-56'
+                                />
+                              </FormControl>
+                              <FormDescription>
+                                {t(
+                                  'Custom metadata returned by the model info endpoints (/api/model/info and /v1/model/info). Organization, team, and project custom params override keys with the same name.'
+                                )}
+                              </FormDescription>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      </SideDrawerSection>
+
+                      {!isOverrideMode && (
+                        <>
+                          {/* Status & Sync */}
+                          <SideDrawerSection>
+                            <h3 className='text-sm font-semibold'>
+                              {t('Status & Sync')}
+                            </h3>
+
+                            <FormField
+                              control={form.control}
+                              name='status'
+                              render={({ field }) => (
+                                <FormItem
+                                  className={sideDrawerSwitchItemClassName()}
+                                >
+                                  <div className='flex flex-col gap-0.5'>
+                                    <FormLabel className='text-base'>
+                                      {t('Model square visibility')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Allow listing when a channel is available and the user has group access. This does not change API access.'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='sync_official'
+                              render={({ field }) => (
+                                <FormItem
+                                  className={sideDrawerSwitchItemClassName()}
+                                >
+                                  <div className='flex flex-col gap-0.5'>
+                                    <FormLabel className='text-base'>
+                                      {t('Allow metadata sync')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Allows selected fields to be overwritten after a sync preview. No automatic synchronization.'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+                          </SideDrawerSection>
+                        </>
+                      )}
+                    </form>
+                  </Form>
+                )}
               <SheetFooter className={sideDrawerFooterClassName('flex-wrap')}>
                 {form.formState.errors.root?.server?.message && (
                   <Alert
@@ -702,7 +848,8 @@ export function ModelMutateDrawer(props: {
                   disabled={
                     isSubmitting ||
                     modelQuery.isError ||
-                    (isEditing && modelQuery.isPending)
+                    metadataPending ||
+                    overrideTargetMissing
                   }
                 >
                   {isSubmitting ? t('Saving...') : t('Save metadata')}
@@ -748,16 +895,17 @@ export function ModelMutateDrawer(props: {
               {(savedModel.name_rule === 0 || pricingName) && (
                 <ModelPricingPanel
                   onDirtyChange={setPricingDirty}
-                  key={
-                    savedModel.name_rule === 0
-                      ? savedModel.model_name
-                      : pricingName
-                  }
+                  key={`${modelPricingScopeKey({
+                    ownerScope: savedModel.owner_scope,
+                    ownerId: savedModel.owner_id,
+                  })}:${savedModel.name_rule === 0 ? savedModel.model_name : pricingName}`}
                   modelName={
                     savedModel.name_rule === 0
                       ? savedModel.model_name
                       : pricingName
                   }
+                  ownerScope={savedModel.owner_scope}
+                  ownerId={savedModel.owner_id}
                 />
               )}
             </div>

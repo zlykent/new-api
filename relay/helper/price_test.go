@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -802,3 +804,107 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestModelPriceHelperUsesTenantPricingOverride(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+	})
+
+	savedRatios := ratio_setting.ModelRatio2JSONString()
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"tenant-priced-model":1,"tenant-global-model":5}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":    `{}`,
+		"billing_setting.billing_expr":    `{}`,
+		"group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+
+	oldSelfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = false
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = oldSelfUse })
+
+	oldPreConsumeMultiplier := operation_setting.GetQuotaSetting().PreConsumeMultiplier
+	operation_setting.GetQuotaSetting().PreConsumeMultiplier = 1
+	t.Cleanup(func() { operation_setting.GetQuotaSetting().PreConsumeMultiplier = oldPreConsumeMultiplier })
+
+	organization := &model.Organization{TenantPolicy: model.TenantPolicy{ModelPricing: model.JSONObject{
+		"tenant-priced-model": model.PricingValues{"ModelRatio": 2.0},
+		"tenant-expr-model": model.PricingValues{
+			"ModelRatio":                   1.0,
+			"billing_setting.billing_mode": "tiered_expr",
+			"billing_setting.billing_expr": `tier("base", p * 2)`,
+		},
+	}}}
+	team := &model.Team{TenantPolicy: model.TenantPolicy{ModelPricing: model.JSONObject{
+		"tenant-priced-model": model.PricingValues{"ModelRatio": 3.0},
+	}}}
+	project := &model.Project{TenantPolicy: model.TenantPolicy{ModelPricing: model.JSONObject{
+		"tenant-priced-model": model.PricingValues{"ModelRatio": 4.0},
+	}}}
+	organizationTenant := &model.TenantContext{Organization: organization}
+	teamTenant := &model.TenantContext{Organization: organization, Team: team}
+	projectTenant := &model.TenantContext{Organization: organization, Team: team, Project: project}
+
+	newContext := func(tenantCtx *model.TenantContext) *gin.Context {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx.Set("group", "default")
+		if tenantCtx != nil {
+			common.SetContextKey(ctx, constant.ContextKeyTenantInfo, tenantCtx)
+		}
+		return ctx
+	}
+
+	for _, tc := range []struct {
+		name           string
+		modelName      string
+		tenantCtx      *model.TenantContext
+		wantRatio      float64
+		wantPreConsume int
+	}{
+		{name: "public fallback", modelName: "tenant-priced-model", wantRatio: 1.0, wantPreConsume: 1000},
+		{name: "organization override", modelName: "tenant-priced-model", tenantCtx: organizationTenant, wantRatio: 2.0, wantPreConsume: 2000},
+		{name: "team overrides organization", modelName: "tenant-priced-model", tenantCtx: teamTenant, wantRatio: 3.0, wantPreConsume: 3000},
+		{name: "project overrides team", modelName: "tenant-priced-model", tenantCtx: projectTenant, wantRatio: 4.0, wantPreConsume: 4000},
+		{name: "tenant without override falls back to public", modelName: "tenant-global-model", tenantCtx: organizationTenant, wantRatio: 5.0, wantPreConsume: 5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newContext(tc.tenantCtx)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: tc.modelName, UserGroup: "default", UsingGroup: "default",
+				BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)},
+			}
+			price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRatio, price.ModelRatio)
+			assert.Equal(t, tc.wantPreConsume, price.QuotaToPreConsume)
+		})
+	}
+
+	t.Run("tiered organization override bills pre-consume", func(t *testing.T) {
+		ctx := newContext(organizationTenant)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "tenant-expr-model", UserGroup: "default", UsingGroup: "default",
+			BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)},
+		}
+		price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+		require.NoError(t, err)
+		require.NotNil(t, info.TieredBillingSnapshot)
+		assert.Equal(t, `tier("base", p * 2)`, info.TieredBillingSnapshot.ExprString)
+		assert.Equal(t, billing_setting.BillingModeTieredExpr, info.TieredBillingSnapshot.BillingMode)
+		assert.Equal(t, "base", info.TieredBillingSnapshot.EstimatedTier)
+		assert.Equal(t, 1000, price.QuotaToPreConsume)
+	})
+}

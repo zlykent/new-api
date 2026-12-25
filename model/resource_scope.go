@@ -179,15 +179,17 @@ func (m *TenantScopeMembership) CanUse(scope string, scopeId int) bool {
 	}
 }
 
-// CanManage 判断用户是否可以管理指定归属范围的资源。公共资源仅全局管理员可管理。
+// CanManage 判断用户是否可以管理指定归属范围的资源。全局管理员管理公共与组织归属；
+// 团队、项目归属属于组织内部资源，由对应组织内的管理者管理。
 func (m *TenantScopeMembership) CanManage(scope string, scopeId int) bool {
 	if m == nil {
 		return false
 	}
+	normalized := strings.ToLower(strings.TrimSpace(scope))
 	if m.All {
-		return true
+		return normalized == "" || normalized == ResourceScopePublic || normalized == ResourceScopeOrganization
 	}
-	switch strings.ToLower(strings.TrimSpace(scope)) {
+	switch normalized {
 	case ResourceScopeOrganization:
 		return slices.Contains(m.ManagedOrganizationIds, scopeId)
 	case ResourceScopeTeam:

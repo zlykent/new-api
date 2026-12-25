@@ -77,17 +77,18 @@ func parseTenantId(c *gin.Context) (int, bool) {
 // organization, team and project requests. Pointers distinguish "absent" from
 // explicit zero values, and empty objects clear the stored JSON columns.
 type tenantPolicyInput struct {
-	Status            *int                 `json:"status"`
-	Models            *model.StringList    `json:"models"`
-	MaxBudget         *int64               `json:"max_budget"`
-	BudgetDuration    *string              `json:"budget_duration"`
-	RpmLimit          *int                 `json:"rpm_limit"`
-	TpmLimit          *int64               `json:"tpm_limit"`
-	ModelRpmLimits    *model.ModelLimitMap `json:"model_rpm_limits"`
-	ModelTpmLimits    *model.ModelLimitMap `json:"model_tpm_limits"`
-	CustomParams      *model.JSONObject    `json:"custom_params"`
-	ModelCustomParams *model.JSONObject    `json:"model_custom_params"`
-	Remark            *string              `json:"remark"`
+	Status               *int                 `json:"status"`
+	Models               *model.StringList    `json:"models"`
+	MaxBudget            *int64               `json:"max_budget"`
+	BudgetDuration       *string              `json:"budget_duration"`
+	RpmLimit             *int                 `json:"rpm_limit"`
+	TpmLimit             *int64               `json:"tpm_limit"`
+	ModelRpmLimits       *model.ModelLimitMap `json:"model_rpm_limits"`
+	ModelTpmLimits       *model.ModelLimitMap `json:"model_tpm_limits"`
+	CustomParams         *model.JSONObject    `json:"custom_params"`
+	ModelCustomParams    *model.JSONObject    `json:"model_custom_params"`
+	OwnModelCustomParams *model.JSONObject    `json:"own_model_custom_params"`
+	Remark               *string              `json:"remark"`
 }
 
 func (input tenantPolicyInput) applyToPolicy(policy *model.TenantPolicy, creating bool) error {
@@ -172,6 +173,17 @@ func (input tenantPolicyInput) applyToPolicy(policy *model.TenantPolicy, creatin
 			policy.ModelCustomParams = params
 		}
 	}
+	if input.OwnModelCustomParams != nil {
+		params := *input.OwnModelCustomParams
+		if len(params) == 0 {
+			policy.OwnModelCustomParams = nil
+		} else {
+			if err := model.ValidateModelCustomParams(params); err != nil {
+				return common.NewMessage("Model custom params must be JSON objects keyed by model name")
+			}
+			policy.OwnModelCustomParams = params
+		}
+	}
 	if input.Remark != nil {
 		policy.Remark = *input.Remark
 	}
@@ -211,6 +223,9 @@ func (input tenantPolicyInput) policyChangesOutside(policy *model.TenantPolicy, 
 		return true
 	}
 	if input.ModelCustomParams != nil && !allowed["model_custom_params"] && !jsonObjectEqual(*input.ModelCustomParams, policy.ModelCustomParams) {
+		return true
+	}
+	if input.OwnModelCustomParams != nil && !allowed["own_model_custom_params"] && !jsonObjectEqual(*input.OwnModelCustomParams, policy.OwnModelCustomParams) {
 		return true
 	}
 	if input.Remark != nil && !allowed["remark"] && *input.Remark != policy.Remark {
@@ -517,14 +532,17 @@ func CreateOrganization(c *gin.Context) {
 			return err
 		}
 		org.Status, org.MaxBudget, org.BudgetResetAt = status, maxBudget, budgetResetAt
-		return tx.Model(&model.Organization{}).Where("id = ?", org.Id).Updates(map[string]any{
+		if err := tx.Model(&model.Organization{}).Where("id = ?", org.Id).Updates(map[string]any{
 			"status":          status,
 			"max_budget":      maxBudget,
 			"budget_reset_at": budgetResetAt,
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+		return model.SyncOrganizationBudgetQuota(tx, &org, userId)
 	})
 	if err != nil {
-		common.ApiError(c, err)
+		respondTenantQuotaError(c, err)
 		return
 	}
 	common.ApiSuccess(c, org)
@@ -545,57 +563,99 @@ func UpdateOrganization(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// 组织设置（含名称、预算、限流、模型白名单与自定义参数）仅 root 可修改，
-	// 其他管理员与组织管理员只负责成员管理。
-	if !model.IsRoot(userId) {
-		if !model.IsAdmin(userId) {
-			if _, err := model.GetOrganizationMember(org.Id, userId); err != nil {
-				respondTenantError(c, http.StatusNotFound, "Organization not found")
-				return
-			}
+	// 组织设置（含名称、预算、限流、模型白名单与分配参数）仅 root 可修改；
+	// 组织管理员只能维护本组织自有模型自定义参数，其他管理员与组织成员只能做成员管理。
+	isRoot := model.IsRoot(userId)
+	if !isRoot {
+		if model.IsAdmin(userId) {
+			respondTenantError(c, http.StatusForbidden, "Permission denied")
+			return
 		}
-		respondTenantError(c, http.StatusForbidden, "Permission denied")
-		return
+		member, err := model.GetOrganizationMember(org.Id, userId)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			respondTenantError(c, http.StatusNotFound, "Organization not found")
+			return
+		}
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if member.Role != model.OrganizationRoleAdmin {
+			respondTenantError(c, http.StatusForbidden, "Permission denied")
+			return
+		}
 	}
 	var request organizationRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if trimmed := strings.TrimSpace(request.Name); trimmed != "" {
-		if utf8.RuneCountInString(trimmed) > 64 {
-			common.ApiError(c, common.NewMessage("Name is too long"))
-			return
+	if isRoot {
+		if trimmed := strings.TrimSpace(request.Name); trimmed != "" {
+			if utf8.RuneCountInString(trimmed) > 64 {
+				common.ApiError(c, common.NewMessage("Name is too long"))
+				return
+			}
+			taken, err := model.OrganizationNameTaken(trimmed, org.Id)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			if taken {
+				common.ApiError(c, common.NewMessage("Organization identifier already exists"))
+				return
+			}
+			org.Name = trimmed
 		}
-		taken, err := model.OrganizationNameTaken(trimmed, org.Id)
-		if err != nil {
+		if request.DisplayName != nil {
+			display := strings.TrimSpace(*request.DisplayName)
+			if utf8.RuneCountInString(display) > 128 {
+				common.ApiError(c, common.NewMessage("Display name is too long"))
+				return
+			}
+			org.DisplayName = display
+		}
+		if err := request.applyToPolicy(&org.TenantPolicy, false); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		if taken {
-			common.ApiError(c, common.NewMessage("Organization identifier already exists"))
+	} else {
+		if trimmed := strings.TrimSpace(request.Name); trimmed != "" && trimmed != org.Name {
+			respondTenantError(c, http.StatusForbidden, "Permission denied")
 			return
 		}
-		org.Name = trimmed
-	}
-	if request.DisplayName != nil {
-		display := strings.TrimSpace(*request.DisplayName)
-		if utf8.RuneCountInString(display) > 128 {
-			common.ApiError(c, common.NewMessage("Display name is too long"))
+		if request.DisplayName != nil && strings.TrimSpace(*request.DisplayName) != org.DisplayName {
+			respondTenantError(c, http.StatusForbidden, "Permission denied")
 			return
 		}
-		org.DisplayName = display
-	}
-	if err := request.applyToPolicy(&org.TenantPolicy, false); err != nil {
-		common.ApiError(c, err)
-		return
+		if request.policyChangesOutside(&org.TenantPolicy, map[string]bool{
+			"own_model_custom_params": true,
+		}) {
+			respondTenantError(c, http.StatusForbidden, "Permission denied")
+			return
+		}
+		restricted := tenantPolicyInput{OwnModelCustomParams: request.OwnModelCustomParams}
+		if err := restricted.applyToPolicy(&org.TenantPolicy, false); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	org.UpdatedAt = common.GetTimestamp()
-	if err := model.DB.Model(&model.Organization{}).Where("id = ?", org.Id).
-		Select("name", "display_name", "status", "models", "max_budget", "budget_duration", "budget_reset_at",
-			"rpm_limit", "tpm_limit", "model_rpm_limits", "model_tpm_limits", "custom_params", "model_custom_params", "remark", "updated_at").
-		Updates(org).Error; err != nil {
-		common.ApiError(c, err)
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Organization{}).Where("id = ?", org.Id).
+			Select("name", "display_name", "status", "models", "max_budget", "budget_duration", "budget_reset_at",
+				"rpm_limit", "tpm_limit", "model_rpm_limits", "model_tpm_limits", "custom_params", "model_custom_params",
+				"own_model_custom_params", "remark", "updated_at").
+			Updates(org).Error; err != nil {
+			return err
+		}
+		if !isRoot {
+			return nil
+		}
+		return model.SyncOrganizationBudgetQuota(tx, org, userId)
+	})
+	if err != nil {
+		respondTenantQuotaError(c, err)
 		return
 	}
 	common.ApiSuccess(c, org)

@@ -406,7 +406,7 @@ func UpdateProject(c *gin.Context) {
 	if err := model.DB.Model(&model.Project{}).Where("id = ?", project.Id).
 		Select("name", "display_name", "model_rpm_limits", "model_tpm_limits", "status", "models", "max_budget",
 			"budget_duration", "budget_reset_at", "rpm_limit", "tpm_limit", "custom_params", "model_custom_params",
-			"remark", "updated_at").
+			"own_model_custom_params", "remark", "updated_at").
 		Updates(project).Error; err != nil {
 		common.ApiError(c, err)
 		return

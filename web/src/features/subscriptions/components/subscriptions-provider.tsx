@@ -16,17 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import React, { useState } from 'react'
 
-import {
-  getOptionValue,
-  useSystemOptions,
-} from '@/features/system-settings/hooks/use-system-options'
+import { getTopupInfo } from '@/features/wallet/api'
 import useDialogState from '@/hooks/use-dialog'
 
-import { type PlanRecord, type SubscriptionsDialogType } from '../types'
-
-const CURRENT_COMPLIANCE_TERMS_VERSION = 'v1'
+import type { PlanRecord, SubscriptionsDialogType } from '../types'
 
 type SubscriptionsContextType = {
   open: SubscriptionsDialogType | null
@@ -49,15 +45,15 @@ export function SubscriptionsProvider({
   const [open, setOpen] = useDialogState<SubscriptionsDialogType>(null)
   const [currentRow, setCurrentRow] = useState<PlanRecord | null>(null)
   const [refreshTrigger, setRefreshTrigger] = useState(0)
-  const { data } = useSystemOptions()
-  const complianceOptions = getOptionValue(data?.data, {
-    'payment_setting.compliance_confirmed': false,
-    'payment_setting.compliance_terms_version': '',
+  // 合规确认状态从当前登录用户可访问的充值信息接口读取，
+  // 不再请求仅 root 可访问的系统配置接口，避免组织管理员收到 403 提示
+  const { data } = useQuery({
+    queryKey: ['subscription-payment-compliance'],
+    queryFn: () => getTopupInfo(),
+    meta: { errorToast: false },
   })
   const complianceConfirmed =
-    complianceOptions['payment_setting.compliance_confirmed'] &&
-    complianceOptions['payment_setting.compliance_terms_version'] ===
-      CURRENT_COMPLIANCE_TERMS_VERSION
+    data?.success === true && data?.data?.payment_compliance_confirmed === true
 
   const triggerRefresh = () => setRefreshTrigger((prev) => prev + 1)
 

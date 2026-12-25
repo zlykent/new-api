@@ -16,14 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useQueries, useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
-import { useModelPricing } from '@/features/model-pricing/api'
+import {
+  getModelPricing,
+  modelPricingQueryKey,
+  modelPricingScopeKey,
+  normalizeModelPricingScope,
+  useModelPricingAccess,
+  type ModelPricingEntry,
+  type NormalizedModelPricingScope,
+} from '@/features/model-pricing/api'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import {
@@ -36,7 +44,10 @@ import { DEFAULT_PAGE_SIZE } from '../constants'
 import { modelsQueryKeys, vendorsQueryKeys } from '../lib'
 import type { ModelSquareState } from '../types'
 import { DataTableBulkActions } from './data-table-bulk-actions'
-import { useModelsColumns } from './models-columns'
+import {
+  useModelsColumns,
+  type ModelPricingTableSnapshot,
+} from './models-columns'
 import { useModels } from './models-provider'
 
 const route = getRouteApi('/_authenticated/models/$section')
@@ -171,23 +182,75 @@ export function ModelsTable() {
   const totalCount = data?.data?.total || 0
   const vendorCounts = data?.data?.vendor_counts
 
-  // Columns configuration
-  const pricingQuery = useModelPricing(
-    models
-      .filter((item) => item.name_rule === 0)
-      .map((item) => item.model_name),
-    models.length > 0
-  )
-  let pricingState: 'loading' | 'error' | undefined
-  if (pricingQuery.isError) pricingState = 'error'
-  else if (pricingQuery.isLoading) pricingState = 'loading'
-  const columns = useModelsColumns(vendors, pricingQuery.data, pricingState)
+  // 按模型归属范围分组拉取定价，仅请求当前用户可维护的范围。
+  const canManagePricing = useModelPricingAccess()
+  const pricingGroupMap = new Map<
+    string,
+    {
+      key: string
+      scope: NormalizedModelPricingScope
+      names: Set<string>
+    }
+  >()
+  for (const model of models) {
+    if (model.name_rule !== 0) continue
+    const scope = normalizeModelPricingScope({
+      ownerScope: model.owner_scope,
+      ownerId: model.owner_id,
+    })
+    const key = modelPricingScopeKey(scope)
+    let group = pricingGroupMap.get(key)
+    if (!group) {
+      group = { key, scope, names: new Set<string>() }
+      pricingGroupMap.set(key, group)
+    }
+    group.names.add(model.model_name)
+  }
+  const pricingGroups = [...pricingGroupMap.values()].map((group) => ({
+    key: group.key,
+    scope: group.scope,
+    names: [...group.names],
+  }))
+  const pricingSnapshot = useQueries({
+    queries: pricingGroups.map((group) => ({
+      queryKey: modelPricingQueryKey(group.names, group.scope),
+      queryFn: () => getModelPricing(group.names, group.scope),
+      enabled: canManagePricing(group.scope),
+      refetchOnWindowFocus: false,
+    })),
+    combine: (results) => {
+      const entries: Record<string, ModelPricingEntry> = {}
+      const states: Record<string, 'loading' | 'error'> = {}
+      results.forEach((query, index) => {
+        const group = pricingGroups[index]
+        if (!group || !canManagePricing(group.scope)) return
+        if (query.isError) {
+          states[group.key] = 'error'
+          return
+        }
+        if (query.isLoading) {
+          states[group.key] = 'loading'
+          return
+        }
+        for (const entry of query.data?.entries ?? []) {
+          entries[`${group.key}:${entry.model_name}`] = entry
+        }
+      })
+      return { entries, states } satisfies ModelPricingTableSnapshot
+    },
+  })
+  const columns = useModelsColumns(vendors, pricingSnapshot)
 
   // React Table instance
   const { table } = useDataTable({
     data: models,
     getRowId: (model) =>
-      model.id > 0 ? `metadata:${model.id}` : `channel:${model.model_name}`,
+      model.id > 0
+        ? `metadata:${model.id}`
+        : `channel:${modelPricingScopeKey({
+            ownerScope: model.owner_scope,
+            ownerId: model.owner_id,
+          })}:${model.model_name}`,
     columns,
     totalCount,
     initialColumnVisibility: {

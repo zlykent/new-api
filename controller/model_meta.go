@@ -182,7 +182,7 @@ func UpdateModelMeta(c *gin.Context) {
 		return
 	}
 	var origin model.Model
-	if err := model.DB.Select("id", "owner_scope", "owner_id", "model_info").First(&origin, m.Id).Error; err != nil {
+	if err := model.DB.Select("id", "owner_scope", "owner_id", "model_name", "model_info").First(&origin, m.Id).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -275,10 +275,6 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if removePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
-		return
-	}
 	membership, ok := loadRequestTenantScope(c)
 	if !ok {
 		return
@@ -289,6 +285,11 @@ func DeleteModelMeta(c *gin.Context) {
 		return
 	}
 	if !checkResourceScopeManage(c, membership, target.OwnerScope, target.OwnerId) {
+		return
+	}
+	// 公共定价仍由超级管理员管理；租户归属记录的定价随模型由对应管理者清理。
+	if removePricing && target.IsPublicResourceScope() && c.GetInt("role") != common.RoleRootUser {
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
 		return
 	}
 	result, err := model.DeleteModelMetadata(membership, []int{id}, removeFromChannels, removePricing)
@@ -310,15 +311,11 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if request.RemovePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
-		return
-	}
 	membership, ok := loadRequestTenantScope(c)
 	if !ok {
 		return
 	}
-	if !membership.All && len(request.ModelIDs) > 0 {
+	if len(request.ModelIDs) > 0 {
 		var targets []model.Model
 		if err := model.DB.Select("id", "owner_scope", "owner_id").Where("id IN ?", request.ModelIDs).Find(&targets).Error; err != nil {
 			common.ApiError(c, err)
@@ -327,6 +324,10 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		for _, target := range targets {
 			if !membership.CanManage(target.OwnerScope, target.OwnerId) {
 				denyTenantScope(c)
+				return
+			}
+			if request.RemovePricing && target.IsPublicResourceScope() && c.GetInt("role") != common.RoleRootUser {
+				c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
 				return
 			}
 		}
@@ -346,6 +347,10 @@ func enrichModels(membership *model.TenantScopeMembership, models []*model.Model
 	if len(models) == 0 {
 		return nil
 	}
+	scopes, err := model.ResolveModelChannelScopes(models)
+	if err != nil {
+		return err
+	}
 	configured, err := model.GetConfiguredModelChannels(membership)
 	if err != nil {
 		return err
@@ -356,11 +361,15 @@ func enrichModels(membership *model.TenantScopeMembership, models []*model.Model
 		}
 		metadata.HasMetadata = metadata.Id > 0
 		channelIDs := make(map[int]struct{})
-		for name, ids := range configured {
-			if metadata.MatchesName(name) {
-				for _, id := range ids {
-					channelIDs[id] = struct{}{}
+		for name, channels := range configured {
+			if !metadata.MatchesName(name) {
+				continue
+			}
+			for _, channel := range channels {
+				if !scopes.AllowsRow(metadata, channel.ResourceScope) {
+					continue
 				}
+				channelIDs[channel.ChannelId] = struct{}{}
 			}
 		}
 		metadata.ConfiguredChannelCount = len(channelIDs)
@@ -369,7 +378,7 @@ func enrichModels(membership *model.TenantScopeMembership, models []*model.Model
 	if err != nil {
 		return err
 	}
-	if err := model.FillModelSquareStates(membership, models, configured, connections); err != nil {
+	if err := model.FillModelSquareStates(membership, models, configured, connections, scopes); err != nil {
 		return err
 	}
 	for _, metadata := range models {
@@ -383,7 +392,7 @@ func enrichModels(membership *model.TenantScopeMembership, models []*model.Model
 		quotas := make(map[int]bool)
 		for _, connection := range connections {
 			name := connection.Model
-			if !metadata.MatchesName(name) {
+			if !metadata.MatchesName(name) || !scopes.AllowsRow(metadata, connection.ResourceScope) {
 				continue
 			}
 			names[name] = true

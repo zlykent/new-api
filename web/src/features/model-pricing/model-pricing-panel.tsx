@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -35,15 +35,16 @@ import {
   ModelPricingEditorPanel,
   type ModelPricingEditorPanelHandle,
 } from '@/features/system-settings/models/model-pricing-sheet'
+import { RESOURCE_SCOPE } from '@/features/tenants/lib/resource-scope'
 import { handleServerError } from '@/lib/handle-server-error'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import {
-  useCanEditModelPricing,
+  normalizeModelPricingScope,
   useModelPricing,
+  useModelPricingAccess,
   useSaveModelPricing,
-  type ModelPricingEntry,
 } from './api'
 import {
   getSitePricingCurrency,
@@ -54,6 +55,8 @@ import { modelPricingDisplay, pricingFromDraft, pricingRow } from './pricing'
 
 export function ModelPricingPanel(props: {
   modelName: string
+  ownerScope?: string | null
+  ownerId?: number | null
   onDirtyChange?: (dirty: boolean) => void
 }) {
   const { t } = useTranslation()
@@ -61,10 +64,26 @@ export function ModelPricingPanel(props: {
   const currencyPreference = usePricingPreferencesStore(
     (state) => state.currency
   )
-  const canEdit = useCanEditModelPricing()
-  const query = useModelPricing([props.modelName], Boolean(props.modelName))
-  const save = useSaveModelPricing()
-  const [entry, setEntry] = useState<ModelPricingEntry | null>(null)
+  const pricingScope = useMemo(
+    () =>
+      normalizeModelPricingScope({
+        ownerScope: props.ownerScope,
+        ownerId: props.ownerId,
+      }),
+    [props.ownerScope, props.ownerId]
+  )
+  const canManagePricing = useModelPricingAccess()
+  const canEdit = canManagePricing(pricingScope)
+  const query = useModelPricing(
+    [props.modelName],
+    Boolean(props.modelName),
+    pricingScope
+  )
+  const save = useSaveModelPricing(pricingScope)
+  // 归属范围变化会触发查询键变化，入口直接从当前范围查询结果派生。
+  const entry = query.data?.entries.find(
+    (item) => item.model_name === props.modelName
+  )
   const [resetOpen, setResetOpen] = useState(false)
   const editor = useRef<ModelPricingEditorPanelHandle>(null)
   const editData = useMemo(() => {
@@ -77,15 +96,6 @@ export function ModelPricingPanel(props: {
     }
     return pricingRow(entry.model_name, values)
   }, [entry])
-
-  useEffect(() => {
-    const loaded = query.data?.entries.find(
-      (item) => item.model_name === props.modelName
-    )
-    if (loaded && (!entry || entry.model_name !== props.modelName)) {
-      setEntry(loaded)
-    }
-  }, [query.data, entry, props.modelName])
 
   const persist = async (reset = false) => {
     if (!entry) return
@@ -100,12 +110,7 @@ export function ModelPricingPanel(props: {
           reset,
         },
       ])
-      const refreshed = await query.refetch()
-      setEntry(
-        refreshed.data?.entries.find(
-          (item) => item.model_name === props.modelName
-        ) ?? null
-      )
+      await query.refetch()
       setResetOpen(false)
       toast.success(t('Model pricing saved'))
     } catch (error) {
@@ -116,7 +121,9 @@ export function ModelPricingPanel(props: {
   if (!canEdit) {
     return (
       <div className='text-muted-foreground p-6 text-sm'>
-        {t('Model pricing is managed by a super administrator.')}
+        {pricingScope.ownerScope === RESOURCE_SCOPE.PUBLIC
+          ? t('Model pricing is managed by a super administrator.')
+          : t('Permission denied')}
       </div>
     )
   }
@@ -162,6 +169,8 @@ export function ModelPricingPanel(props: {
       <ModelPricingEditorPanel
         embedded
         ref={editor}
+        ownerScope={pricingScope.ownerScope}
+        ownerId={pricingScope.ownerId}
         editData={editData}
         usageSchema={entry.usage_schema}
         pluginVariants={entry.plugin_variants}
@@ -243,10 +252,7 @@ export function ModelPricingPanel(props: {
                     const loaded = refreshed.data?.entries.find(
                       (item) => item.model_name === props.modelName
                     )
-                    if (loaded) {
-                      setEntry(loaded)
-                      save.reset()
-                    }
+                    if (loaded) save.reset()
                   }}
                 >
                   {t('Reload pricing')}

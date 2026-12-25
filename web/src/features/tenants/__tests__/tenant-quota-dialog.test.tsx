@@ -46,6 +46,7 @@ import type {
   ProjectMemberResponse,
   TeamMemberResponse,
   TeamResponse,
+  TenantQuotaAllocatedTarget,
   TenantQuotaGrant,
   TenantQuotaMutationResult,
   TenantQuotaSummary,
@@ -84,6 +85,7 @@ const basePolicy = {
   model_tpm_limits: {},
   custom_params: {},
   model_custom_params: {},
+  own_model_custom_params: {},
   remark: '',
 }
 
@@ -193,11 +195,23 @@ function makeGrant(
     target_type: 'organization',
     target_id: 1,
     amount: 5000000,
-    reclaimed: 0,
     created_by: 1,
     created_at: 1700000000,
     remark: '',
-    remaining: 5000000,
+    ...overrides,
+  }
+}
+
+function makeAllocatedTarget(
+  overrides: Partial<TenantQuotaAllocatedTarget> = {}
+): TenantQuotaAllocatedTarget {
+  return {
+    target_type: 'team',
+    target_id: 21,
+    allocated: 1500000,
+    reclaimed: 0,
+    net: 1500000,
+    grants: [],
     ...overrides,
   }
 }
@@ -205,6 +219,9 @@ function makeGrant(
 const organizationSummary: TenantQuotaSummary = {
   target_type: 'organization',
   target_id: 1,
+  max_budget: 7000000,
+  unlimited: false,
+  total_quota: 7000000,
   quota: 5000000,
   quota_out: 2000000,
   grants: [
@@ -216,47 +233,67 @@ const organizationSummary: TenantQuotaSummary = {
       target_type: 'organization',
       target_id: 1,
       amount: 6000000,
-      reclaimed: 1000000,
-      remaining: 5000000,
       remark: 'seed',
     }),
-  ],
-  out_grants: [
     makeGrant({
-      id: 201,
+      id: 101,
       kind: 'allocation',
-      source_type: 'organization',
-      source_id: 1,
-      target_type: 'team',
-      target_id: 21,
-      amount: 1500000,
-      reclaimed: 500000,
-      remaining: 1000000,
-      remark: 'team budget',
-    }),
-    makeGrant({
-      id: 202,
-      kind: 'allocation',
-      source_type: 'organization',
-      source_id: 1,
-      target_type: 'organization_member',
-      target_id: 5,
-      amount: 500000,
-      reclaimed: 500000,
-      remaining: 0,
-      remark: 'used by bob',
-    }),
-    makeGrant({
-      id: 203,
-      kind: 'topup',
       source_type: 'system',
       source_id: 0,
       target_type: 'organization',
       target_id: 1,
-      amount: 250000,
+      amount: 2000000,
+      remark: 'system budget',
+    }),
+  ],
+  allocated_targets: [
+    makeAllocatedTarget({
+      target_type: 'team',
+      target_id: 21,
+      allocated: 1500000,
+      reclaimed: 250000,
+      net: 1250000,
+      grants: [
+        makeGrant({
+          id: 203,
+          kind: 'reclaim',
+          source_type: 'organization',
+          source_id: 1,
+          target_type: 'team',
+          target_id: 21,
+          amount: 250000,
+          remark: 'team refund',
+        }),
+        makeGrant({
+          id: 201,
+          kind: 'allocation',
+          source_type: 'organization',
+          source_id: 1,
+          target_type: 'team',
+          target_id: 21,
+          amount: 1500000,
+          remark: 'team budget',
+        }),
+      ],
+    }),
+    makeAllocatedTarget({
+      target_type: 'organization_member',
+      target_id: 5,
+      allocated: 500000,
       reclaimed: 0,
-      remaining: 250000,
-      remark: 'non-allocation',
+      net: 500000,
+      grants: [
+        makeGrant({
+          id: 202,
+          kind: 'allocation',
+          source_type: 'organization',
+          source_id: 1,
+          target_type: 'organization_member',
+          target_id: 5,
+          amount: 500000,
+          remark: 'used by bob',
+        }),
+      ],
     }),
   ],
 }
@@ -264,6 +301,9 @@ const organizationSummary: TenantQuotaSummary = {
 const projectSummary: TenantQuotaSummary = {
   target_type: 'project',
   target_id: 41,
+  max_budget: 2000000,
+  unlimited: false,
+  total_quota: 2000000,
   quota: 2000000,
   quota_out: 0,
   grants: [
@@ -275,12 +315,10 @@ const projectSummary: TenantQuotaSummary = {
       target_type: 'project',
       target_id: 41,
       amount: 2000000,
-      reclaimed: 0,
-      remaining: 2000000,
       remark: 'project budget',
     }),
   ],
-  out_grants: [],
+  allocated_targets: [],
 }
 
 function makeMutationResult(
@@ -348,33 +386,124 @@ describe('TenantQuotaDialog', () => {
     vi.mocked(getProjectMembers).mockResolvedValue(ok([makeProjectMember()]))
   })
 
-  it('shows the quota summary and only offers reclaim for open allocation grants', async () => {
+  it('aggregates allocations per target and shows the operation details for a target', async () => {
     const user = userEvent.setup()
     renderDialog()
 
     expect(await screen.findByText('Quota management')).toBeVisible()
     expect(screen.getByText('Manage quota for Acme Org.')).toBeVisible()
+    expect(screen.getByText('Total quota')).toBeVisible()
     expect(screen.getByText('Available quota')).toBeVisible()
     expect(screen.getByText('Allocated quota')).toBeVisible()
+    expect(screen.queryByText('Reclaimed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Remaining')).not.toBeInTheDocument()
 
     const receivedRow = (await screen.findByText('seed')).closest('tr')
     expect(receivedRow).not.toBeNull()
+
+    const totalCard = screen.getByText('Total quota').parentElement
+    const availableCard = screen.getByText('Available quota').parentElement
+    const allocatedCard = screen.getByText('Allocated quota').parentElement
+    expect(totalCard).not.toBeNull()
+    expect(availableCard).not.toBeNull()
+    expect(allocatedCard).not.toBeNull()
+    expect(within(totalCard as HTMLElement).getByText('$14')).toBeVisible()
+    expect(within(availableCard as HTMLElement).getByText('$10')).toBeVisible()
+    expect(within(allocatedCard as HTMLElement).getByText('$4')).toBeVisible()
+
     expect(within(receivedRow as HTMLElement).getByText('Top-up')).toBeVisible()
     expect(within(receivedRow as HTMLElement).getByText('System')).toBeVisible()
     expect(within(receivedRow as HTMLElement).getByText('$12')).toBeVisible()
-    expect(within(receivedRow as HTMLElement).getByText('$10')).toBeVisible()
+    expect(
+      within(receivedRow as HTMLElement).queryByText('$10')
+    ).not.toBeInTheDocument()
+
+    const budgetRow = (await screen.findByText('system budget')).closest('tr')
+    expect(budgetRow).not.toBeNull()
+    expect(
+      within(budgetRow as HTMLElement).getByText('Allocation')
+    ).toBeVisible()
+    expect(within(budgetRow as HTMLElement).getByText('System')).toBeVisible()
+    expect(within(budgetRow as HTMLElement).getByText('$4')).toBeVisible()
 
     await user.click(screen.getByRole('tab', { name: 'Allocated' }))
-    const allocationRow = (await screen.findByText('team budget')).closest('tr')
-    expect(allocationRow).not.toBeNull()
+
+    expect(screen.queryByText('team budget')).not.toBeInTheDocument()
+    expect(screen.queryByText('team refund')).not.toBeInTheDocument()
+    expect(screen.queryByText('used by bob')).not.toBeInTheDocument()
+
+    const teamRow = (await screen.findByText('Alpha Team')).closest('tr')
+    expect(teamRow).not.toBeNull()
+    expect(within(teamRow as HTMLElement).getByText('Team')).toBeVisible()
+    expect(within(teamRow as HTMLElement).getByText('$2.5')).toBeVisible()
+
+    const memberRow = screen.getByText('Bob').closest('tr')
+    expect(memberRow).not.toBeNull()
+    expect(within(memberRow as HTMLElement).getByText('Member')).toBeVisible()
+    expect(within(memberRow as HTMLElement).getByText('$1')).toBeVisible()
+
+    await user.click(
+      within(teamRow as HTMLElement).getByRole('button', {
+        name: 'View details',
+      })
+    )
+
+    const detailDescription = await screen.findByText(
+      'Allocation and reclaim records for this target.'
+    )
+    expect(detailDescription).toBeVisible()
+    const detailDialog = detailDescription.closest(
+      '[data-slot="dialog-content"]'
+    ) as HTMLElement | null
+    expect(detailDialog).not.toBeNull()
+    const detail = detailDialog as HTMLElement
+
+    const allocatedDetailCard =
+      within(detail).getByText('Allocated').parentElement
+    const reclaimedDetailCard =
+      within(detail).getByText('Reclaimed').parentElement
+    const netDetailCard =
+      within(detail).getByText('Net allocated').parentElement
+    expect(allocatedDetailCard).not.toBeNull()
+    expect(reclaimedDetailCard).not.toBeNull()
+    expect(netDetailCard).not.toBeNull()
     expect(
-      within(allocationRow as HTMLElement).getByText('Alpha Team')
+      within(allocatedDetailCard as HTMLElement).getByText('$3')
     ).toBeVisible()
-    expect(within(allocationRow as HTMLElement).getByText('$2')).toBeVisible()
-    expect(within(allocationRow as HTMLElement).getByText('$1')).toBeVisible()
-    expect(screen.getAllByRole('button', { name: 'Reclaim' })).toHaveLength(1)
-    expect(screen.getByText('Bob')).toBeVisible()
-    expect(screen.getByText('non-allocation')).toBeVisible()
+    expect(
+      within(reclaimedDetailCard as HTMLElement).getByText('$0.5')
+    ).toBeVisible()
+    expect(within(netDetailCard as HTMLElement).getByText('$2.5')).toBeVisible()
+
+    const refundRow = within(detail).getByText('team refund').closest('tr')
+    expect(refundRow).not.toBeNull()
+    expect(within(refundRow as HTMLElement).getByText('Reclaim')).toBeVisible()
+    expect(within(refundRow as HTMLElement).getByText('-$0.5')).toBeVisible()
+
+    const detailBudgetRow = within(detail)
+      .getByText('team budget')
+      .closest('tr')
+    expect(detailBudgetRow).not.toBeNull()
+    expect(
+      within(detailBudgetRow as HTMLElement).getByText('Allocation')
+    ).toBeVisible()
+    expect(within(detailBudgetRow as HTMLElement).getByText('$3')).toBeVisible()
+
+    const detailFooter = detail.querySelector(
+      '[data-slot="dialog-footer"]'
+    ) as HTMLElement | null
+    expect(detailFooter).not.toBeNull()
+    await user.click(
+      within(detailFooter as HTMLElement).getByRole('button', {
+        name: 'Close',
+      })
+    )
+    await waitFor(() =>
+      expect(
+        screen.queryByText('Allocation and reclaim records for this target.')
+      ).not.toBeInTheDocument()
+    )
+    expect(screen.getByText('Quota management')).toBeVisible()
   })
 
   it('tops up quota after converting from the display currency and refreshes the summary', async () => {
@@ -459,6 +588,64 @@ describe('TenantQuotaDialog', () => {
     )
   })
 
+  it('allows allocating beyond a negative balance when the budget is unlimited', async () => {
+    const user = userEvent.setup()
+    const onChanged = vi.fn()
+    const successToast = vi.spyOn(toast, 'success')
+    const errorToast = vi.spyOn(toast, 'error')
+    vi.mocked(getTenantQuotaGrants).mockResolvedValue(
+      ok({
+        ...organizationSummary,
+        max_budget: -1,
+        unlimited: true,
+        total_quota: 0,
+        quota: -1000000,
+        quota_out: 3000000,
+        grants: [],
+      })
+    )
+    vi.mocked(allocateTenantQuota).mockResolvedValue(
+      ok(makeMutationResult({ quota: -4000000, quota_out: 6000000 }))
+    )
+
+    renderDialog({ onChanged })
+    expect(await screen.findByText('Available: Unlimited')).toBeVisible()
+    expect(screen.queryByText('Top up quota')).not.toBeInTheDocument()
+
+    const totalCard = screen.getByText('Total quota').parentElement
+    const availableCard = screen.getByText('Available quota').parentElement
+    const allocatedCard = screen.getByText('Allocated quota').parentElement
+    expect(totalCard).not.toBeNull()
+    expect(availableCard).not.toBeNull()
+    expect(allocatedCard).not.toBeNull()
+    expect(
+      within(totalCard as HTMLElement).getByText('Unlimited')
+    ).toBeVisible()
+    expect(
+      within(availableCard as HTMLElement).getByText('Unlimited')
+    ).toBeVisible()
+    expect(within(allocatedCard as HTMLElement).getByText('$6')).toBeVisible()
+
+    await user.click(screen.getByRole('combobox', { name: 'Target' }))
+    await user.click(await screen.findByRole('option', { name: 'Alpha Team' }))
+    fireEvent.change(getInput('tenant-quota-allocate-amount'), {
+      target: { value: '6' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Allocate' }))
+
+    await waitFor(() =>
+      expect(allocateTenantQuota).toHaveBeenCalledWith('organization', 1, {
+        target_type: 'team',
+        target_id: 21,
+        amount: 3000000,
+        remark: undefined,
+      })
+    )
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    expect(successToast).toHaveBeenCalledWith('Quota allocated successfully')
+    expect(errorToast).not.toHaveBeenCalled()
+  })
+
   it('rejects an allocation larger than the available quota without calling the API', async () => {
     const user = userEvent.setup()
     const errorToast = vi.spyOn(toast, 'error')
@@ -476,7 +663,7 @@ describe('TenantQuotaDialog', () => {
     expect(allocateTenantQuota).not.toHaveBeenCalled()
   })
 
-  it('reclaims only the remaining allocation quota and blocks amounts above it', async () => {
+  it('reclaims quota from the selected target as an independent operation', async () => {
     const user = userEvent.setup()
     const onChanged = vi.fn()
     const successToast = vi.spyOn(toast, 'success')
@@ -487,48 +674,35 @@ describe('TenantQuotaDialog', () => {
 
     renderDialog({ onChanged })
     await screen.findByText('seed')
-    await user.click(screen.getByRole('tab', { name: 'Allocated' }))
-    const allocationRow = (await screen.findByText('team budget')).closest('tr')
-    expect(allocationRow).not.toBeNull()
-    await user.click(
-      within(allocationRow as HTMLElement).getByRole('button', {
-        name: 'Reclaim',
-      })
-    )
 
-    const confirmDialog = await screen.findByRole('alertdialog')
-    expect(within(confirmDialog).getByText('Reclaim quota')).toBeVisible()
-    expect(within(confirmDialog).getByText('Reclaimable: $2')).toBeVisible()
-    const amountInput = getInput('tenant-quota-reclaim-amount')
-    expect(amountInput).toHaveValue(2)
-
-    fireEvent.change(amountInput, { target: { value: '3' } })
-    await user.click(
-      within(confirmDialog).getByRole('button', { name: 'Reclaim' })
-    )
-    expect(errorToast).toHaveBeenCalledWith(
-      'Reclaim amount exceeds the remaining allocated quota'
-    )
+    await user.click(screen.getByRole('button', { name: 'Reclaim' }))
+    expect(errorToast).toHaveBeenCalledWith('Select a target')
     expect(reclaimTenantQuota).not.toHaveBeenCalled()
 
-    fireEvent.change(amountInput, { target: { value: '1.5' } })
-    await user.type(getInput('tenant-quota-reclaim-remark'), 'return')
-    await user.click(
-      within(confirmDialog).getByRole('button', { name: 'Reclaim' })
-    )
+    await user.click(screen.getByRole('combobox', { name: 'Target' }))
+    await user.click(await screen.findByRole('option', { name: 'Alpha Team' }))
+    await user.click(screen.getByRole('button', { name: 'Reclaim' }))
+    expect(errorToast).toHaveBeenCalledWith('Enter an amount greater than 0')
+    expect(reclaimTenantQuota).not.toHaveBeenCalled()
+
+    fireEvent.change(getInput('tenant-quota-allocate-amount'), {
+      target: { value: '1.5' },
+    })
+    await user.type(getInput('tenant-quota-allocate-remark'), 'return')
+    await user.click(screen.getByRole('button', { name: 'Reclaim' }))
 
     await waitFor(() =>
       expect(reclaimTenantQuota).toHaveBeenCalledWith('organization', 1, {
-        grant_id: 201,
+        target_type: 'team',
+        target_id: 21,
         amount: 750000,
         remark: 'return',
       })
     )
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
     expect(successToast).toHaveBeenCalledWith('Quota reclaimed successfully')
-    await waitFor(() =>
-      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
-    )
+    expect(getInput('tenant-quota-allocate-amount')).toHaveValue(0)
+    expect(getInput('tenant-quota-allocate-remark')).toHaveValue('')
   })
 
   it('hides top-up for projects and allocates to project members', async () => {
@@ -577,6 +751,6 @@ describe('TenantQuotaDialog', () => {
     renderDialog()
 
     expect(await screen.findByText('Failed to load quota')).toBeVisible()
-    expect(screen.getAllByText('-').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText('-')).toHaveLength(3)
   })
 })

@@ -284,16 +284,14 @@ func DeleteRedemptionBatch(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !membership.All {
-		var redemptions []model.Redemption
-		if err := model.DB.Select("id", "owner_scope", "owner_id").Where("id IN ?", request.Ids).Find(&redemptions).Error; err != nil {
-			common.ApiError(c, err)
+	var redemptions []model.Redemption
+	if err := model.DB.Select("id", "owner_scope", "owner_id").Where("id IN ?", request.Ids).Find(&redemptions).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	for _, redemption := range redemptions {
+		if !checkResourceScopeManage(c, membership, redemption.OwnerScope, redemption.OwnerId) {
 			return
-		}
-		for _, redemption := range redemptions {
-			if !checkResourceScopeManage(c, membership, redemption.OwnerScope, redemption.OwnerId) {
-				return
-			}
 		}
 	}
 	count, err := model.BatchDeleteRedemptions(request.Ids)

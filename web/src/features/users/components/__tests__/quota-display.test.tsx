@@ -276,6 +276,12 @@ async function renderUsersList(emptyInvitation = false) {
             aff_count: emptyInvitation ? 0 : 2,
             aff_history_quota: emptyInvitation ? 0 : 500000,
             inviter_id: emptyInvitation ? 0 : 42,
+            organization: {
+              id: 7,
+              name: 'acme',
+              display_name: 'Acme Inc',
+              role: 'member',
+            },
           },
         ],
         total: 1,

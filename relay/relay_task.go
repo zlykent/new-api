@@ -327,8 +327,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if pinnedPlugin.Plugin != nil {
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
-	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
-	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
+	tenant := helper.TenantContextFromGin(c)
+	exprStr, overridden, exists := helper.TenantTaskBillingExpr(tenant, pluginKey, modelName, info.UpstreamModelName)
+	useTiered := exists || helper.TenantBillingMode(tenant, modelName) == billing_setting.BillingModeTieredExpr
 	// A plugin that also relays the model charges its chat requests with the
 	// model-level price. Its tasks share only a per-call price or a usage
 	// expression; any other price would charge them a chat price.

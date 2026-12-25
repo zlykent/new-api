@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQuery } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
@@ -31,7 +32,7 @@ import {
   PasswordStrength,
 } from '@/components/password-strength'
 import { Turnstile } from '@/components/turnstile'
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -43,7 +44,11 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { register, wechatLoginByCode } from '@/features/auth/api'
+import {
+  getOrganizationInvitationPreview,
+  register,
+  wechatLoginByCode,
+} from '@/features/auth/api'
 import { LegalConsent } from '@/features/auth/components/legal-consent'
 import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { registerFormSchema } from '@/features/auth/constants'
@@ -52,6 +57,7 @@ import { useEmailVerification } from '@/features/auth/hooks/use-email-verificati
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import {
   getAffiliateCode,
+  getInvitationTokenFromUrl,
   saveAffiliateCode,
 } from '@/features/auth/lib/storage'
 import { useStatus } from '@/hooks/use-status'
@@ -74,6 +80,29 @@ export function SignUpForm({
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
 
   const { status } = useStatus()
+  const invitationToken = useMemo(() => getInvitationTokenFromUrl(), [])
+  const invitationPreviewQuery = useQuery({
+    queryKey: ['organization-invitation-preview', invitationToken],
+    queryFn: ({ signal }) =>
+      getOrganizationInvitationPreview(invitationToken, signal),
+    enabled: invitationToken.length > 0,
+    retry: false,
+    meta: { errorToast: false },
+  })
+  const invitationPreview = invitationPreviewQuery.data?.success
+    ? invitationPreviewQuery.data.data
+    : undefined
+  const invitationInvalid =
+    invitationToken.length > 0 &&
+    invitationPreviewQuery.isSuccess &&
+    invitationPreview?.valid === false
+  const effectiveInviteToken =
+    invitationToken && !invitationInvalid ? invitationToken : ''
+  const invitedOrganizationName = invitationPreview?.valid
+    ? invitationPreview.organization_display_name?.trim() ||
+      invitationPreview.organization_name?.trim() ||
+      ''
+    : ''
   const {
     isTurnstileEnabled,
     turnstileReady,
@@ -104,7 +133,7 @@ export function SignUpForm({
     name: 'confirmPassword',
   })
 
-  const emailValue = form.watch('email')
+  const emailValue = useWatch({ control: form.control, name: 'email' })
   const registrationEnabled =
     status?.register_enabled ?? status?.data?.register_enabled ?? true
   const passwordRegisterEnabled =
@@ -135,14 +164,6 @@ export function SignUpForm({
       ''
     )
   }, [status])
-
-  useEffect(() => {
-    if (requiresLegalConsent) {
-      setAgreedToLegal(false)
-    } else {
-      setAgreedToLegal(true)
-    }
-  }, [requiresLegalConsent])
 
   useEffect(() => {
     const aff = new URLSearchParams(window.location.search).get('aff')?.trim()
@@ -189,6 +210,7 @@ export function SignUpForm({
         verification_code: verificationCode || undefined,
         aff_code: getAffiliateCode(),
         turnstile: turnstileToken,
+        invite_token: effectiveInviteToken || undefined,
       })
 
       if (res?.success) {
@@ -231,7 +253,10 @@ export function SignUpForm({
 
     setIsWeChatSubmitting(true)
     try {
-      const res = await wechatLoginByCode(wechatCode)
+      const res = await wechatLoginByCode(
+        wechatCode,
+        effectiveInviteToken || undefined
+      )
       if (res?.success) {
         handleWeChatDialogChange(false)
         if (await handleLoginResult(res.data)) {
@@ -413,6 +438,27 @@ export function SignUpForm({
         className={cn('grid gap-4', className)}
         {...props}
       >
+        {invitationPreview?.valid ? (
+          <Alert>
+            <AlertTitle>{t('Organization invitation')}</AlertTitle>
+            <AlertDescription>
+              {t(
+                'You have been invited to join {{name}}. Signing up will add you to this organization automatically.',
+                { name: invitedOrganizationName }
+              )}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+        {invitationInvalid ? (
+          <Alert variant='destructive'>
+            <AlertTitle>{t('Organization invitation')}</AlertTitle>
+            <AlertDescription>
+              {t(
+                'This invite link is invalid or has expired. You can still sign up, but you will not join an organization.'
+              )}
+            </AlertDescription>
+          </Alert>
+        ) : null}
         {passwordFields}
         <LegalConsent
           status={status}

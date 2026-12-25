@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Coins, KeyRound, Plus } from 'lucide-react'
+import { Coins, KeyRound, Plus, UserPlus } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -24,6 +24,7 @@ import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 
 import { getTenantDisplayName } from '../lib/tenant-display'
+import { OrganizationInvitationsDialog } from './organization-invitations-dialog'
 import {
   OrganizationMembersManager,
   type OrganizationMembersManagerHandle,
@@ -44,6 +45,7 @@ export function OrganizationMembersPage(props: OrganizationMembersPageProps) {
   const { t } = useTranslation()
   const managerRef = useRef<OrganizationMembersManagerHandle>(null)
   const [tokensOpen, setTokensOpen] = useState(false)
+  const [invitationsOpen, setInvitationsOpen] = useState(false)
   const [quotaOpen, setQuotaOpen] = useState(false)
   const displayName = getTenantDisplayName(props.organization)
 
@@ -75,6 +77,14 @@ export function OrganizationMembersPage(props: OrganizationMembersPageProps) {
             <Coins className='h-4 w-4' />
             {t('Quota')}
           </Button>
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => setInvitationsOpen(true)}
+          >
+            <UserPlus className='h-4 w-4' />
+            {t('Invite members')}
+          </Button>
           <Button size='sm' onClick={() => managerRef.current?.openCreate()}>
             <Plus className='h-4 w-4' />
             {t('Add member')}
@@ -91,6 +101,11 @@ export function OrganizationMembersPage(props: OrganizationMembersPageProps) {
       <OrganizationTokensDialog
         open={tokensOpen}
         onOpenChange={setTokensOpen}
+        organization={props.organization}
+      />
+      <OrganizationInvitationsDialog
+        open={invitationsOpen}
+        onOpenChange={setInvitationsOpen}
         organization={props.organization}
       />
       <TenantQuotaDialog

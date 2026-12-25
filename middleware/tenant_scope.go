@@ -26,10 +26,6 @@ func RequireChannelScope(manageOnly bool) gin.HandlerFunc {
 			abortWithWebMessage(c, http.StatusInternalServerError, "", common.NewMessage("Failed to check tenant scope"))
 			return
 		}
-		if membership.All {
-			c.Next()
-			return
-		}
 		channel, err := model.GetChannelById(id, false)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

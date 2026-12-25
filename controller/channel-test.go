@@ -100,6 +100,63 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 	return rootUser.Id, nil
 }
 
+// channelTenantContext 按渠道归属范围加载对应的租户上下文，
+// 让渠道测试按归属组织/团队/项目保存的模型定价计算价格，而不是只看公共定价。
+func channelTenantContext(channel *model.Channel) *model.TenantContext {
+	if channel == nil {
+		return nil
+	}
+	scope, ownerId := channel.NormalizeResourceScope()
+	if scope == model.ResourceScopePublic || ownerId <= 0 {
+		return nil
+	}
+	tenant := &model.TenantContext{}
+	switch scope {
+	case model.ResourceScopeOrganization:
+		org, err := model.GetOrganizationById(ownerId)
+		if err != nil || org == nil {
+			return nil
+		}
+		tenant.OrganizationId = org.Id
+		tenant.Organization = org
+	case model.ResourceScopeTeam:
+		team, err := model.GetTeamById(ownerId)
+		if err != nil || team == nil {
+			return nil
+		}
+		tenant.TeamId = team.Id
+		tenant.Team = team
+		if team.OrganizationId > 0 {
+			if org, orgErr := model.GetOrganizationById(team.OrganizationId); orgErr == nil {
+				tenant.OrganizationId = org.Id
+				tenant.Organization = org
+			}
+		}
+	case model.ResourceScopeProject:
+		project, err := model.GetProjectById(ownerId)
+		if err != nil || project == nil {
+			return nil
+		}
+		tenant.ProjectId = project.Id
+		tenant.Project = project
+		if project.TeamId > 0 {
+			if team, teamErr := model.GetTeamById(project.TeamId); teamErr == nil {
+				tenant.TeamId = team.Id
+				tenant.Team = team
+				if team.OrganizationId > 0 {
+					if org, orgErr := model.GetOrganizationById(team.OrganizationId); orgErr == nil {
+						tenant.OrganizationId = org.Id
+						tenant.Organization = org
+					}
+				}
+			}
+		}
+	default:
+		return nil
+	}
+	return tenant
+}
+
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -211,6 +268,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	c.Set("base_url", channel.GetBaseURL())
 	group, _ := model.GetUserGroup(testUserID, false)
 	c.Set("group", group)
+	// 渠道归属组织/团队/项目时注入租户上下文，测试定价按归属层的租户定价解析。
+	if tenant := channelTenantContext(channel); tenant != nil {
+		common.SetContextKey(c, constant.ContextKeyTenantInfo, tenant)
+	}
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, testModel)
 	if newAPIError != nil {
@@ -547,6 +608,8 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	milliseconds := tok.Sub(tik).Milliseconds()
 	consumedTime := float64(milliseconds) / 1000.0
 	other := buildTestLogOther(c, info, priceData, usage, tieredResult)
+	// 渠道测试不产生真实扣费，清除租户上下文避免把测试用量计入租户预算与 TPM 统计。
+	common.SetContextKey(c, constant.ContextKeyTenantInfo, (*model.TenantContext)(nil))
 	model.RecordConsumeLog(c, testUserID, model.RecordConsumeLogParams{
 		ChannelId:        channel.Id,
 		PromptTokens:     usage.PromptTokens,

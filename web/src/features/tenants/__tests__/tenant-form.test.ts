@@ -56,6 +56,7 @@ const basePolicy: TenantPolicy = {
   model_tpm_limits: {},
   custom_params: {},
   model_custom_params: {},
+  own_model_custom_params: {},
   remark: '',
 }
 

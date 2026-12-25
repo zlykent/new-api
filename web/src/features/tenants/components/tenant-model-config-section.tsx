@@ -16,7 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useController, useFormContext } from 'react-hook-form'
+import { useMemo } from 'react'
+import { useController, useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import { SideDrawerSection } from '@/components/drawer-layout'
@@ -45,6 +46,19 @@ export function TenantModelConfigSection(props: TenantModelConfigSectionProps) {
     control: form.control,
     name: 'model_custom_params',
   })
+  const selectedModels = useWatch({ control: form.control, name: 'models' })
+  // 已分配模型白名单非空时，模型配置表只列出分配给该范围的模型；
+  // 空白名单默认全部公共模型分配给该范围，保持展示全部候选。
+  const candidateModels = useMemo(() => {
+    const selected = Array.isArray(selectedModels)
+      ? selectedModels.map((name) => name.trim()).filter(Boolean)
+      : []
+    if (selected.length === 0) return props.models
+    const selectedSet = new Set(selected)
+    const known = props.models.filter((name) => selectedSet.has(name))
+    const knownSet = new Set(known)
+    return [...known, ...selected.filter((name) => !knownSet.has(name))]
+  }, [props.models, selectedModels])
 
   return (
     <SideDrawerSection>
@@ -60,7 +74,7 @@ export function TenantModelConfigSection(props: TenantModelConfigSectionProps) {
       </div>
       <div className='grid gap-2'>
         <ModelConfigField
-          models={props.models}
+          models={candidateModels}
           disabled={props.disabled}
           rpmLimits={{
             value: rpmLimits.field.value || '',

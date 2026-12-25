@@ -29,13 +29,26 @@ type TokenDetails struct {
 }
 
 type QuotaInfo struct {
-	InputDetails  TokenDetails
-	OutputDetails TokenDetails
-	ModelName     string
-	UsePrice      bool
-	ModelPrice    float64
-	ModelRatio    float64
-	GroupRatio    float64
+	InputDetails         TokenDetails
+	OutputDetails        TokenDetails
+	UsePrice             bool
+	ModelPrice           float64
+	ModelRatio           float64
+	CompletionRatio      float64
+	AudioRatio           float64
+	AudioCompletionRatio float64
+	GroupRatio           float64
+}
+
+// resolveBillingRatios 返回本次结算使用的补全与音频倍率。
+// 普通按倍率计费直接使用 ModelPriceHelper 解析出的 PriceData 倍率（已包含租户定价）；
+// 按次计费与阶梯表达式未填充这些字段，回退到全局倍率配置以保持原日志行为。
+func resolveBillingRatios(relayInfo *relaycommon.RelayInfo, modelName string) (completionRatio, audioRatio, audioCompletionRatio float64) {
+	if relayInfo != nil && !relayInfo.PriceData.UsePrice && relayInfo.TieredBillingSnapshot == nil {
+		priceData := relayInfo.PriceData
+		return priceData.CompletionRatio, priceData.AudioRatio, priceData.AudioCompletionRatio
+	}
+	return ratio_setting.GetCompletionRatio(modelName), ratio_setting.GetAudioRatio(modelName), ratio_setting.GetAudioCompletionRatio(modelName)
 }
 
 func hasCustomModelRatio(modelName string, currentRatio float64) bool {
@@ -56,9 +69,9 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 		return common.QuotaFromDecimalChecked(quota)
 	}
 
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(info.ModelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(info.ModelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(info.ModelName))
+	completionRatio := decimal.NewFromFloat(info.CompletionRatio)
+	audioRatio := decimal.NewFromFloat(info.AudioRatio)
+	audioCompletionRatio := decimal.NewFromFloat(info.AudioCompletionRatio)
 
 	groupRatio := decimal.NewFromFloat(info.GroupRatio)
 	modelRatio := decimal.NewFromFloat(info.ModelRatio)
@@ -118,7 +131,8 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	audioOutTokens := usage.OutputTokenDetails.AudioTokens
 	groupRatio := ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
 	modelRatio := relayInfo.PriceData.ModelRatio
-	if modelRatio == 0 {
+	if modelRatio == 0 && relayInfo.TieredBillingSnapshot != nil {
+		// 阶梯表达式模式没有在 PriceData 写入模型倍率，沿用全局倍率做实时估算
 		modelRatio, _, _ = ratio_setting.GetModelRatio(modelName)
 	}
 
@@ -135,6 +149,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 		actualGroupRatio = userGroupRatio
 	}
 
+	completionRatio, audioRatio, audioCompletionRatio := resolveBillingRatios(relayInfo, modelName)
 	quotaInfo := QuotaInfo{
 		InputDetails: TokenDetails{
 			TextTokens:  textInputTokens,
@@ -144,10 +159,12 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 			TextTokens:  textOutTokens,
 			AudioTokens: audioOutTokens,
 		},
-		ModelName:  modelName,
-		UsePrice:   relayInfo.UsePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: actualGroupRatio,
+		UsePrice:             relayInfo.UsePrice,
+		ModelRatio:           modelRatio,
+		CompletionRatio:      completionRatio,
+		AudioRatio:           audioRatio,
+		AudioCompletionRatio: audioCompletionRatio,
+		GroupRatio:           actualGroupRatio,
 	}
 
 	quota, clamp := calculateAudioQuota(quotaInfo)
@@ -203,9 +220,10 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	audioOutTokens := usage.OutputTokenDetails.AudioTokens
 
 	tokenName := ctx.GetString("token_name")
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(modelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(modelName))
+	completionRatioValue, audioRatioValue, audioCompletionRatioValue := resolveBillingRatios(relayInfo, modelName)
+	completionRatio := decimal.NewFromFloat(completionRatioValue)
+	audioRatio := decimal.NewFromFloat(audioRatioValue)
+	audioCompletionRatio := decimal.NewFromFloat(audioCompletionRatioValue)
 
 	modelRatio := relayInfo.PriceData.ModelRatio
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
@@ -221,11 +239,13 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 			TextTokens:  textOutTokens,
 			AudioTokens: audioOutTokens,
 		},
-		ModelName:  modelName,
-		UsePrice:   usePrice,
-		ModelPrice: modelPrice,
-		ModelRatio: modelRatio,
-		GroupRatio: groupRatio,
+		UsePrice:             usePrice,
+		ModelPrice:           modelPrice,
+		ModelRatio:           modelRatio,
+		CompletionRatio:      completionRatioValue,
+		AudioRatio:           audioRatioValue,
+		AudioCompletionRatio: audioCompletionRatioValue,
+		GroupRatio:           groupRatio,
 	}
 
 	quota, clamp := calculateAudioQuota(quotaInfo)
@@ -338,9 +358,10 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 
 	tokenName := ctx.GetString("token_name")
 	billingModelName := relayInfo.GetBillingModelName()
-	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(billingModelName))
-	audioRatio := decimal.NewFromFloat(ratio_setting.GetAudioRatio(billingModelName))
-	audioCompletionRatio := decimal.NewFromFloat(ratio_setting.GetAudioCompletionRatio(billingModelName))
+	completionRatioValue, audioRatioValue, audioCompletionRatioValue := resolveBillingRatios(relayInfo, billingModelName)
+	completionRatio := decimal.NewFromFloat(completionRatioValue)
+	audioRatio := decimal.NewFromFloat(audioRatioValue)
+	audioCompletionRatio := decimal.NewFromFloat(audioCompletionRatioValue)
 
 	modelRatio := relayInfo.PriceData.ModelRatio
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
@@ -356,10 +377,12 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 			TextTokens:  textOutTokens,
 			AudioTokens: audioOutTokens,
 		},
-		ModelName:  billingModelName,
-		UsePrice:   usePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: groupRatio,
+		UsePrice:             usePrice,
+		ModelRatio:           modelRatio,
+		CompletionRatio:      completionRatioValue,
+		AudioRatio:           audioRatioValue,
+		AudioCompletionRatio: audioCompletionRatioValue,
+		GroupRatio:           groupRatio,
 	}
 
 	quota, clamp := calculateAudioQuota(quotaInfo)

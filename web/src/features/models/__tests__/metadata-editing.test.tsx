@@ -32,7 +32,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { pricingOptions } from '@/features/model-pricing/pricing'
 import { api } from '@/lib/api'
-import { useAuthStore } from '@/stores/auth-store'
+import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 
 import { DataTableRowActions } from '../components/data-table-row-actions'
 import { ModelMutateDrawer } from '../components/drawers/model-mutate-drawer'
@@ -54,13 +54,40 @@ const model = {
   updated_time: 1,
 }
 
+const orgAdminUser: AuthUser = {
+  id: 9,
+  username: 'org-admin',
+  role: 1,
+  permissions: { tenant_manager: true },
+  organization: {
+    id: 5,
+    name: 'acme',
+    display_name: 'Acme Org',
+    role: 'org_admin',
+  },
+  roles: [
+    {
+      role: 'organization_admin',
+      scope: 'organization',
+      resource_id: 5,
+      name: 'acme',
+    },
+  ],
+}
+
 afterEach(() => {
   cleanup()
   useAuthStore.getState().auth.reset()
 })
 
-function renderModelActions(currentModel: Model = model, role = 100) {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role })
+function renderModelActions(
+  currentModel: Model = model,
+  role = 100,
+  user?: AuthUser
+) {
+  useAuthStore
+    .getState()
+    .auth.setUser(user ?? { id: 1, username: 'admin', role })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -290,6 +317,113 @@ describe('model pricing entry', () => {
     expect(price).toHaveValue('2')
     client.clear()
   })
+
+  it('lets organization administrators price models owned by their organization', async () => {
+    const orgModel: Model = {
+      ...model,
+      id: 9,
+      model_name: 'org-model',
+      owner_scope: 'organization',
+      owner_id: 5,
+    }
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/models/pricing') {
+        return {
+          data: {
+            success: true,
+            data: {
+              entries: [
+                {
+                  model_name: 'org-model',
+                  version: 'v1',
+                  configured: { ModelPrice: 1.5 },
+                  effective: { ModelPrice: 1.5 },
+                },
+              ],
+              options: pricingOptions({}),
+              empty_version: 'empty',
+            },
+          },
+        }
+      }
+      if (url === '/api/models/9') {
+        return { data: { success: true, data: orgModel } }
+      }
+      return { data: { success: true, data: { items: [] } } }
+    })
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { effective: { ModelPrice: 0 } } },
+    })
+    const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+      data: { success: true },
+    })
+    const client = renderModelActions(orgModel, 1, orgAdminUser)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Pricing' }))
+    expect(
+      await screen.findByRole('button', { name: 'Save model prices' })
+    ).toBeVisible()
+    const price = await screen.findByPlaceholderText('0.01')
+    await user.clear(price)
+    await user.type(price, '0')
+    await user.click(screen.getByRole('button', { name: 'Save model prices' }))
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith('/api/models/pricing', {
+        owner_scope: 'organization',
+        owner_id: 5,
+        changes: [
+          {
+            model_name: 'org-model',
+            expected_version: 'v1',
+            pricing: {
+              ModelPrice: 0,
+              'billing_setting.billing_mode': 'ratio',
+            },
+            reset: false,
+          },
+        ],
+      })
+    )
+    expect(get.mock.calls.some(([url]) => url === '/api/models/pricing')).toBe(
+      true
+    )
+    expect(
+      get.mock.calls.some(([url]) => url === '/api/option/model_pricing')
+    ).toBe(false)
+    client.clear()
+  })
+
+  it('hides pricing for public models from organization administrators', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url.startsWith('/api/organization/')) {
+        return {
+          data: {
+            success: true,
+            data: {
+              items: [{ id: 5, name: 'acme', my_role: 'org_admin' }],
+              total: 1,
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: { items: [] } } }
+    })
+    const client = renderModelActions(
+      { ...model, owner_scope: 'public', owner_id: 0 },
+      1,
+      orgAdminUser
+    )
+    expect(
+      screen.queryByRole('button', { name: 'Pricing' })
+    ).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+    )
+    expect(
+      screen.queryByRole('button', { name: 'Pricing' })
+    ).not.toBeInTheDocument()
+    client.clear()
+  })
 })
 
 describe('metadata editing', () => {
@@ -371,6 +505,9 @@ describe('metadata editing', () => {
   it.each([undefined, 0])(
     'does not copy a vendor to the next model when its vendor_id is %s',
     async (vendorId) => {
+      useAuthStore
+        .getState()
+        .auth.setUser({ id: 2, username: 'admin', role: 10 })
       const second = {
         ...model,
         id: 8,
@@ -688,7 +825,10 @@ describe('metadata editing', () => {
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true, data: modelWithInfo } })
     const client = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
     })
     render(
       <QueryClientProvider client={client}>
@@ -735,6 +875,299 @@ describe('metadata editing', () => {
         { skipBusinessError: true, skipErrorHandler: true }
       )
     )
+    client.clear()
+  })
+
+  it('saves a public model edit to the managed organization without creating a model record', async () => {
+    const publicModel: Model = {
+      ...model,
+      owner_scope: 'public',
+      owner_id: 0,
+      model_info: { a: 1 },
+    }
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (String(url).startsWith('/api/organization/')) {
+        return {
+          data: {
+            success: true,
+            data: {
+              items: [
+                {
+                  id: 5,
+                  name: 'acme',
+                  display_name: 'Acme Org',
+                  my_role: 'org_admin',
+                  custom_params: {},
+                  model_custom_params: { 'example-model': { a: 2 } },
+                  own_model_custom_params: { 'other-model': { k: 'v' } },
+                },
+              ],
+              total: 1,
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: { items: [], total: 0 } } }
+    })
+    const post = vi.spyOn(api, 'post')
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          id: 5,
+          name: 'acme',
+          own_model_custom_params: {
+            'other-model': { k: 'v' },
+            'example-model': { a: 2 },
+          },
+        },
+      },
+    })
+    const client = renderModelActions(publicModel, 1)
+    const user = userEvent.setup()
+    expect(
+      screen.queryByRole('button', { name: 'Open menu' })
+    ).not.toBeInTheDocument()
+    const editButton = screen.getByRole('button', { name: 'Edit' })
+    await waitFor(() => expect(editButton).toBeEnabled())
+    await user.click(editButton)
+    expect(
+      await screen.findByText(
+        'Editing this public model saves an override in your managed scope. Overrides closer to the user take precedence.'
+      )
+    ).toBeVisible()
+    expect(screen.queryByLabelText('Description')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('combobox', { name: 'Resource scope' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('tab', { name: 'Pricing' })
+    ).not.toBeInTheDocument()
+    const modelInfo = await screen.findByRole('textbox', {
+      name: 'Custom model info',
+    })
+    // 组织自有参数不继承公共记录或组织分配的参数，只保存本组织设置。
+    expect(modelInfo).toHaveValue('')
+    fireEvent.input(modelInfo, { target: { value: '{"a": 2}' } })
+    await user.click(screen.getByRole('button', { name: 'Save metadata' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    expect(put).toHaveBeenCalledWith('/api/organization/5', {
+      own_model_custom_params: {
+        'other-model': { k: 'v' },
+        'example-model': { a: 2 },
+      },
+    })
+    expect(post).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalledWith('/api/models/7')
+    expect(get).toHaveBeenCalledWith(
+      expect.stringMatching(/^\/api\/organization\//)
+    )
+    client.clear()
+  })
+
+  it('initializes org-owned params for the model and removes the key when cleared', async () => {
+    const publicModel: Model = {
+      ...model,
+      owner_scope: 'public',
+      owner_id: 0,
+      model_info: { a: 1 },
+    }
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (String(url).startsWith('/api/organization/')) {
+        return {
+          data: {
+            success: true,
+            data: {
+              items: [
+                {
+                  id: 5,
+                  name: 'acme',
+                  display_name: 'Acme Org',
+                  my_role: 'org_admin',
+                  custom_params: {},
+                  model_custom_params: { 'example-model': { a: 2 } },
+                  own_model_custom_params: {
+                    'example-model': { a: 3 },
+                    'other-model': { k: 'v' },
+                  },
+                },
+              ],
+              total: 1,
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: { items: [], total: 0 } } }
+    })
+    const post = vi.spyOn(api, 'post')
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, data: { id: 5 } } })
+    const client = renderModelActions(publicModel, 1)
+    const user = userEvent.setup()
+    const editButton = screen.getByRole('button', { name: 'Edit' })
+    await waitFor(() => expect(editButton).toBeEnabled())
+    await user.click(editButton)
+    const modelInfo = await screen.findByRole('textbox', {
+      name: 'Custom model info',
+    })
+    await waitFor(() =>
+      expect(modelInfo).toHaveValue(JSON.stringify({ a: 3 }, null, 2))
+    )
+    fireEvent.input(modelInfo, { target: { value: '' } })
+    await user.click(screen.getByRole('button', { name: 'Save metadata' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    expect(put).toHaveBeenCalledWith('/api/organization/5', {
+      own_model_custom_params: { 'other-model': { k: 'v' } },
+    })
+    expect(post).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalledWith('/api/models/7')
+    client.clear()
+  })
+
+  it('blocks saving public model overrides without a managed organization, team, or project', async () => {
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'user', role: 1 })
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { items: [], total: 0 } },
+    })
+    const post = vi.spyOn(api, 'post')
+    const put = vi.spyOn(api, 'put')
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelMutateDrawer
+          open
+          onOpenChange={() => {}}
+          currentRow={{
+            ...model,
+            owner_scope: 'public',
+            owner_id: 0,
+            model_info: { a: 1 },
+          }}
+        />
+      </QueryClientProvider>
+    )
+    expect(
+      await screen.findByText(
+        'No managed organization, team, or project is available to save custom parameters for this public model.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('textbox', { name: 'Custom model info' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save metadata' })).toBeDisabled()
+    expect(put).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
+    client.clear()
+  })
+
+  it('binds a new model to the organization admin organization without requiring selection', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 9,
+      username: 'org-admin',
+      role: 1,
+      organization: {
+        id: 5,
+        name: 'acme',
+        display_name: 'Acme Org',
+        role: 'org_admin',
+      },
+    })
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { items: [], total: 0 } },
+    })
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true },
+    })
+    const close = vi.fn()
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelMutateDrawer open onOpenChange={close} />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await waitFor(() =>
+      expect(
+        screen.getByRole('combobox', { name: 'Resource scope' })
+      ).toHaveValue('Organization')
+    )
+    expect(
+      screen.queryByRole('combobox', { name: 'Organization' })
+    ).not.toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('Model Name *'), 'org-model')
+    await user.click(screen.getByRole('button', { name: 'Save metadata' }))
+
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith(
+        '/api/models/',
+        expect.objectContaining({
+          model_name: 'org-model',
+          owner_scope: 'organization',
+          owner_id: 5,
+        }),
+        { skipBusinessError: true, skipErrorHandler: true }
+      )
+    )
+    expect(close).toHaveBeenCalledWith(false)
+    client.clear()
+  })
+
+  it('closes a new model drawer without a discard prompt when the organization is auto-bound', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 9,
+      username: 'org-admin',
+      role: 1,
+      organization: {
+        id: 5,
+        name: 'acme',
+        display_name: 'Acme Org',
+        role: 'org_admin',
+      },
+    })
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { items: [], total: 0 } },
+    })
+    const close = vi.fn()
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelMutateDrawer open onOpenChange={close} />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await waitFor(() =>
+      expect(
+        screen.getByRole('combobox', { name: 'Resource scope' })
+      ).toHaveValue('Organization')
+    )
+    expect(
+      screen.queryByRole('combobox', { name: 'Organization' })
+    ).not.toBeInTheDocument()
+
+    const closeButtons = screen.getAllByRole('button', { name: 'Close' })
+    const closeButton = closeButtons.at(-1)
+    if (!closeButton) throw new Error('Close button not found')
+    await user.click(closeButton)
+
+    expect(close).toHaveBeenCalledWith(false)
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     client.clear()
   })
 })

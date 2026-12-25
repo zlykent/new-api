@@ -59,3 +59,9 @@ export function saveAffiliateCode(code: string): void {
     console.error('Failed to save affiliate code:', error)
   }
 }
+
+/** 从当前页面地址读取组织邀请令牌，不持久化到浏览器存储。 */
+export function getInvitationTokenFromUrl(): string {
+  if (typeof window === 'undefined') return ''
+  return new URLSearchParams(window.location.search).get('invite')?.trim() ?? ''
+}

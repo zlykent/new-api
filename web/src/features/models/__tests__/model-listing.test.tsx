@@ -46,12 +46,15 @@ import type {
   ModelPricingEntry,
 } from '@/features/model-pricing/api'
 import { pricingOptions } from '@/features/model-pricing/pricing'
+import { Models } from '@/features/models'
 import { usePricingColumns } from '@/features/pricing/components/pricing-columns'
 import type { PricingModel } from '@/features/pricing/types'
 import fr from '@/i18n/locales/fr.json'
 import zhCN from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
-import { useAuthStore } from '@/stores/auth-store'
+import { ROLE } from '@/lib/roles'
+import { Route as ModelsSectionRoute } from '@/routes/_authenticated/models/$section'
+import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
@@ -120,12 +123,22 @@ async function renderList(
   ],
   options: {
     pricing?: ModelPricingEntry[] | Promise<ModelPricingConfig>
+    scopedPricing?: ModelPricingEntry[]
     waitForPricing?: boolean
     initialUrl?: string
     total?: number
+    user?: AuthUser
+    modelsPage?: boolean
+    organizations?: Array<{
+      id: number
+      name: string
+      display_name?: string
+    }>
   } = {}
 ) {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
+  useAuthStore
+    .getState()
+    .auth.setUser(options.user ?? { id: 1, username: 'admin', role: 100 })
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/models/' || url === '/api/models/search') {
       return {
@@ -134,6 +147,9 @@ async function renderList(
           data: { items, total: options.total ?? items.length },
         },
       }
+    }
+    if (url === '/api/models/missing') {
+      return { data: { success: true, data: [] } }
     }
     if (url === '/api/models/7') {
       return { data: { success: true, data: metadata } }
@@ -153,6 +169,27 @@ async function renderList(
         },
       }
     }
+    if (url === '/api/models/pricing') {
+      return {
+        data: {
+          success: true,
+          data: {
+            entries: options.scopedPricing ?? [],
+            options: pricingOptions({}),
+            empty_version: 'empty',
+          },
+        },
+      }
+    }
+    if (url.startsWith('/api/organization/')) {
+      const organizations = options.organizations ?? []
+      return {
+        data: {
+          success: true,
+          data: { items: organizations, total: organizations.length },
+        },
+      }
+    }
     return { data: { success: true, data: { items: [] } } }
   })
   const client = new QueryClient({
@@ -167,7 +204,7 @@ async function renderList(
   const models = createRoute({
     getParentRoute: () => authenticated,
     path: 'models/$section',
-    component: Page,
+    component: options.modelsPage ? Models : Page,
   })
   const router = createRouter({
     routeTree: root.addChildren([authenticated.addChildren([models])]),
@@ -188,6 +225,34 @@ async function renderList(
     await waitFor(() => expect(client.isFetching()).toBe(0))
   }
   return { ...result, get, router }
+}
+
+async function modelSectionPath(user: AuthUser, section: string) {
+  useAuthStore.getState().auth.setUser(user)
+  const root = createRootRoute()
+  const authenticated = createRoute({
+    getParentRoute: () => root,
+    id: '_authenticated',
+  })
+  const models = createRoute({
+    getParentRoute: () => authenticated,
+    path: 'models/$section',
+    beforeLoad: ModelsSectionRoute.options.beforeLoad as () => void,
+  })
+  const forbidden = createRoute({
+    getParentRoute: () => authenticated,
+    path: '/403',
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([
+      authenticated.addChildren([models, forbidden]),
+    ]),
+    history: createMemoryHistory({
+      initialEntries: [`/models/${section}`],
+    }),
+  })
+  await router.load()
+  return router.state.location.pathname
 }
 
 beforeEach(() => {
@@ -855,3 +920,220 @@ it.each([
     }
   }
 )
+
+it.each([
+  {
+    name: 'redirects an organization administrator from vendors to metadata',
+    user: {
+      id: 9,
+      username: 'org-admin',
+      role: ROLE.USER,
+      permissions: { tenant_manager: true },
+    },
+    section: 'vendors',
+    want: '/models/metadata',
+  },
+  {
+    name: 'redirects an organization administrator from deployments to metadata',
+    user: {
+      id: 9,
+      username: 'org-admin',
+      role: ROLE.USER,
+      permissions: { tenant_manager: true },
+    },
+    section: 'deployments',
+    want: '/models/metadata',
+  },
+  {
+    name: 'keeps global-only model sections available to a global administrator',
+    user: { id: 10, username: 'admin', role: ROLE.ADMIN },
+    section: 'vendors',
+    want: '/models/vendors',
+  },
+  {
+    name: 'blocks a user without tenant management from model management',
+    user: { id: 11, username: 'member', role: ROLE.USER },
+    section: 'metadata',
+    want: '/403',
+  },
+])('$name', async ({ user, section, want }) => {
+  await expect(modelSectionPath(user, section)).resolves.toBe(want)
+})
+
+it('hides global model sections, sync entry points, and vendor bulk actions from organization administrators', async () => {
+  const orgModel: Model = {
+    ...metadata,
+    id: 8,
+    model_name: 'org-owned',
+    owner_scope: 'organization',
+    owner_id: 1,
+  }
+  await renderList([orgModel, metadata], {
+    user: {
+      id: 9,
+      username: 'org-admin',
+      role: ROLE.USER,
+      permissions: { tenant_manager: true },
+    },
+    modelsPage: true,
+  })
+  expect(screen.getByRole('tab', { name: 'Models' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  expect(screen.queryByRole('tab', { name: 'Vendors' })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('tab', { name: 'Deployments' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Sync metadata' })
+  ).not.toBeInTheDocument()
+
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('checkbox', { name: 'Select org-owned' }))
+  const toolbar = screen.getByRole('toolbar', { name: /Bulk actions/ })
+  expect(
+    within(toolbar).queryByRole('button', { name: 'Change vendor' })
+  ).not.toBeInTheDocument()
+  expect(
+    within(toolbar).queryByRole('button', { name: 'Clear vendor' })
+  ).not.toBeInTheDocument()
+  expect(
+    within(toolbar).getByRole('button', { name: 'Copy model names' })
+  ).toBeEnabled()
+  expect(
+    within(toolbar).getByRole('button', { name: 'Delete selected models' })
+  ).toBeEnabled()
+
+  const [primaryMenu] = screen.getAllByRole('button', { name: 'Open menu' })
+  await user.click(primaryMenu)
+  expect(await screen.findByText('Missing Models')).toBeVisible()
+  expect(screen.queryByText('Prefill Groups')).not.toBeInTheDocument()
+  await user.click(screen.getByText('Missing Models'))
+  const dialog = await screen.findByRole('dialog', { name: 'Missing Models' })
+  expect(
+    within(dialog).queryByRole('button', { name: 'Sync missing metadata' })
+  ).not.toBeInTheDocument()
+  expect(
+    await within(dialog).findByText('No missing models found.')
+  ).toBeVisible()
+})
+
+it('loads organization-owned model pricing from the scoped endpoint for organization administrators', async () => {
+  const orgModel: Model = {
+    ...metadata,
+    id: 8,
+    model_name: 'org-owned',
+    owner_scope: 'organization',
+    owner_id: 5,
+  }
+  const orgChannelModel: Model = {
+    ...channel,
+    model_name: 'org-channel-only',
+    owner_scope: 'organization',
+    owner_id: 5,
+  }
+  const orgAdmin: AuthUser = {
+    id: 9,
+    username: 'org-admin',
+    role: ROLE.USER,
+    permissions: { tenant_manager: true },
+    organization: {
+      id: 5,
+      name: 'acme',
+      display_name: 'Acme Org',
+      role: 'org_admin',
+    },
+    roles: [
+      {
+        role: 'organization_admin',
+        scope: 'organization',
+        resource_id: 5,
+        name: 'acme',
+      },
+    ],
+  }
+  const { get } = await renderList([orgModel, orgChannelModel, metadata], {
+    user: orgAdmin,
+    modelsPage: true,
+    organizations: [{ id: 5, name: 'acme', display_name: 'Acme Org' }],
+    scopedPricing: [
+      {
+        model_name: 'org-owned',
+        version: 'v1',
+        configured: {},
+        effective: { ModelRatio: 0.625, CompletionRatio: 8 },
+      },
+      {
+        model_name: 'org-channel-only',
+        version: 'empty',
+        configured: {},
+        effective: { ModelRatio: 0.5 },
+      },
+    ],
+  })
+  const price = screen.getByRole('button', {
+    name: 'View pricing for org-owned',
+  })
+  expect(within(price).getByText('1.25')).toBeVisible()
+  expect(screen.getByText('Super admin')).toBeVisible()
+
+  // 渠道合成行即使没有元数据记录，也展示其真实归属范围。
+  const syntheticRow = screen
+    .getByRole('button', { name: 'org-channel-only' })
+    .closest('tr')
+  if (!syntheticRow) throw new Error('organization channel row not found')
+  expect(within(syntheticRow).getByText('Organization')).toBeVisible()
+  expect(within(syntheticRow).getByText('Acme Org')).toBeVisible()
+  expect(
+    within(syntheticRow).getByRole('button', {
+      name: 'View pricing for org-channel-only',
+    })
+  ).toBeVisible()
+
+  const pricingCall = get.mock.calls.find(
+    ([url]) => url === '/api/models/pricing'
+  )
+  expect(pricingCall).toBeDefined()
+  const params = pricingCall?.[1]?.params
+  expect(params).toBeInstanceOf(URLSearchParams)
+  const search = params as URLSearchParams
+  expect(search.get('owner_scope')).toBe('organization')
+  expect(search.get('owner_id')).toBe('5')
+  expect(search.getAll('model')).toEqual(['org-owned', 'org-channel-only'])
+  expect(
+    get.mock.calls.some(([url]) => url === '/api/option/model_pricing')
+  ).toBe(false)
+})
+
+it('keeps global model sections and vendor controls available to global administrators', async () => {
+  await renderList([metadata], {
+    user: { id: 10, username: 'admin', role: ROLE.ADMIN },
+    modelsPage: true,
+  })
+  expect(screen.getByRole('tab', { name: 'Models' })).toBeVisible()
+  expect(screen.getByRole('tab', { name: 'Vendors' })).toBeVisible()
+  expect(screen.getByRole('tab', { name: 'Deployments' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Sync metadata' })).toBeVisible()
+
+  const user = userEvent.setup()
+  await user.click(
+    screen.getByRole('checkbox', { name: 'Select catalog-only' })
+  )
+  const toolbar = screen.getByRole('toolbar', { name: /Bulk actions/ })
+  expect(
+    within(toolbar).getByRole('button', { name: 'Change vendor' })
+  ).toBeEnabled()
+  expect(
+    within(toolbar).getByRole('button', { name: 'Clear vendor' })
+  ).toBeEnabled()
+
+  const [primaryMenu] = screen.getAllByRole('button', { name: 'Open menu' })
+  await user.click(primaryMenu)
+  expect(await screen.findByText('Prefill Groups')).toBeVisible()
+  await user.click(screen.getByText('Missing Models'))
+  const dialog = await screen.findByRole('dialog', { name: 'Missing Models' })
+  expect(
+    within(dialog).getByRole('button', { name: 'Sync missing metadata' })
+  ).toBeVisible()
+})

@@ -111,7 +111,7 @@ export function RedemptionsMutateDrawer({
     null
   )
 
-  const defaultScope = useDefaultResourceScope()
+  const defaultResourceScope = useDefaultResourceScope()
   const form = useForm<RedemptionFormValues>({
     resolver: zodResolver(getRedemptionFormSchema(t)),
     defaultValues: REDEMPTION_FORM_DEFAULT_VALUES,
@@ -121,11 +121,12 @@ export function RedemptionsMutateDrawer({
   // 新建兑换码时应用非全局管理员可用的默认归属范围。
   useApplyDefaultResourceScope({
     active: open && !isUpdate,
-    defaultScope,
+    defaultScope: defaultResourceScope.scope,
+    defaultOwnerId: defaultResourceScope.ownerId,
     scope: ownerScope,
-    onApply: (nextScope) => {
+    onApply: (nextScope, nextOwnerId) => {
       form.setValue('owner_scope', nextScope, { shouldDirty: false })
-      form.setValue('owner_id', 0, { shouldDirty: false })
+      form.setValue('owner_id', nextOwnerId, { shouldDirty: false })
     },
   })
 

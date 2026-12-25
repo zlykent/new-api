@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -62,20 +63,145 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	return groupRatioInfo
 }
 
+// TenantContextFromGin 返回请求上下文携带的租户信息，无租户上下文的请求返回 nil。
+func TenantContextFromGin(c *gin.Context) *model.TenantContext {
+	if c == nil {
+		return nil
+	}
+	tenant, _ := common.GetContextKeyType[*model.TenantContext](c, constant.ContextKeyTenantInfo)
+	return tenant
+}
+
+// pricingNumber 读取定价配置中的数值项。
+func pricingNumber(values model.PricingValues, key string) (float64, bool) {
+	switch number := values[key].(type) {
+	case float64:
+		return number, true
+	case float32:
+		return float64(number), true
+	case int:
+		return float64(number), true
+	case int64:
+		return float64(number), true
+	default:
+		return 0, false
+	}
+}
+
+// pricingNumberOr 读取定价配置中的数值项，缺失或类型不符时返回回退值。
+func pricingNumberOr(values model.PricingValues, key string, fallback float64) float64 {
+	if number, ok := pricingNumber(values, key); ok {
+		return number
+	}
+	return fallback
+}
+
+func pricingString(values model.PricingValues, key string) string {
+	expression, _ := values[key].(string)
+	return expression
+}
+
+func pricingPluginExpression(values model.PricingValues, pluginKey string) (string, bool) {
+	var expression string
+	var exists bool
+	switch variants := values[billing_setting.PluginBillingExprOption].(type) {
+	case map[string]any:
+		var expressionValue any
+		expressionValue, exists = variants[pluginKey]
+		expression, _ = expressionValue.(string)
+	case map[string]string:
+		expression, exists = variants[pluginKey]
+	default:
+		return "", false
+	}
+	return expression, exists && strings.TrimSpace(expression) != ""
+}
+
+// TenantBillingMode 返回租户上下文对模型生效的计费模式；租户未配置该模型时回退公共配置。
+func TenantBillingMode(tenant *model.TenantContext, modelName string) string {
+	if effective, ok := model.TenantEffectiveModelPricing(tenant, modelName); ok {
+		if pricingString(effective, "billing_setting.billing_mode") == billing_setting.BillingModeTieredExpr {
+			return billing_setting.BillingModeTieredExpr
+		}
+		return billing_setting.BillingModeRatio
+	}
+	return billing_setting.GetBillingMode(modelName)
+}
+
+// TenantBillingExpr 返回租户上下文对模型生效的计费表达式；租户未配置该模型时回退公共配置。
+func TenantBillingExpr(tenant *model.TenantContext, modelName string) (string, bool) {
+	if effective, ok := model.TenantEffectiveModelPricing(tenant, modelName); ok {
+		if pricingString(effective, "billing_setting.billing_mode") != billing_setting.BillingModeTieredExpr {
+			return "", false
+		}
+		expression := pricingString(effective, "billing_setting.billing_expr")
+		return expression, strings.TrimSpace(expression) != ""
+	}
+	return billing_setting.GetBillingExpr(modelName)
+}
+
+// TenantPluginBillingExpr 返回租户上下文对模型生效的插件计费表达式。
+// 模型在租户层存在定价配置时仅使用租户配置的插件覆盖，不再继承公共插件表达式。
+func TenantPluginBillingExpr(tenant *model.TenantContext, pluginKey, modelName string) (string, bool) {
+	if effective, ok := model.TenantEffectiveModelPricing(tenant, modelName); ok {
+		return pricingPluginExpression(effective, pluginKey)
+	}
+	return billing_setting.GetPluginBillingExpr(pluginKey, modelName)
+}
+
+// TenantTaskBillingExpr 是 ResolveTaskBillingExpr 的租户定价版本：
+// 租户为模型保存了定价时按租户配置解析插件覆盖与模型表达式，否则回退公共配置。
+func TenantTaskBillingExpr(tenant *model.TenantContext, pluginKey, modelName, mappedModel string) (expression string, overridden, ok bool) {
+	if pluginKey != "" {
+		if expr, found := TenantPluginBillingExpr(tenant, pluginKey, modelName); found {
+			return expr, true, true
+		}
+		if mappedModel != "" && mappedModel != modelName {
+			if expr, found := TenantPluginBillingExpr(tenant, pluginKey, mappedModel); found {
+				return expr, true, true
+			}
+		}
+	}
+	if TenantBillingMode(tenant, modelName) == billing_setting.BillingModeTieredExpr {
+		expression, ok = TenantBillingExpr(tenant, modelName)
+		return expression, false, ok
+	}
+	if mappedModel != "" && mappedModel != modelName && TenantBillingMode(tenant, mappedModel) == billing_setting.BillingModeTieredExpr {
+		expression, ok = TenantBillingExpr(tenant, mappedModel)
+		return expression, false, ok && strings.TrimSpace(expression) != ""
+	}
+	return "", false, false
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
+	tenant := TenantContextFromGin(c)
 	if info != nil {
-		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
+		if matched := resolveBillingModelName(tenant, info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
 			info.BillingModelName = matched
 		}
 	}
 	billingModelName := info.GetBillingModelName()
-	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
+	tenantPricing, hasTenantPricing := model.TenantEffectiveModelPricing(tenant, billingModelName)
+	var modelPrice float64
+	var usePrice bool
+	if hasTenantPricing {
+		modelPrice, usePrice = pricingNumber(tenantPricing, "ModelPrice")
+	} else {
+		modelPrice, usePrice = ratio_setting.GetModelPrice(billingModelName, false)
+	}
 
 	groupRatioInfo := HandleGroupRatio(c, info)
 
+	billingMode := billing_setting.GetBillingMode(billingModelName)
+	if hasTenantPricing {
+		billingMode = pricingString(tenantPricing, "billing_setting.billing_mode")
+		if billingMode == "" {
+			billingMode = billing_setting.BillingModeRatio
+		}
+	}
 	// Check if this model uses tiered_expr billing
-	if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
-		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
+	if billingMode == billing_setting.BillingModeTieredExpr {
+		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo, tenant)
 	}
 
 	var preConsumedQuota int
@@ -98,7 +224,12 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		preConsumedTokens := float64(promptTokens) * preConsumeMultiplier
 		var success bool
 		var matchName string
-		modelRatio, success, matchName = ratio_setting.GetModelRatio(billingModelName)
+		if hasTenantPricing {
+			modelRatio, success = pricingNumber(tenantPricing, "ModelRatio")
+			matchName = ratio_setting.FormatMatchingModelName(billingModelName)
+		} else {
+			modelRatio, success, matchName = ratio_setting.GetModelRatio(billingModelName)
+		}
 		if !success {
 			acceptUnsetRatio := false
 			if info.UserSetting.AcceptUnsetRatioModel {
@@ -108,16 +239,25 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 				return hosttypes.PriceData{}, modelPriceNotConfiguredError(c, matchName, info.UserId)
 			}
 		}
-		completionRatio = ratio_setting.GetCompletionRatio(billingModelName)
-		cacheRatio, _ = ratio_setting.GetCacheRatio(billingModelName)
-		cacheCreationRatio, _ = ratio_setting.GetCreateCacheRatio(billingModelName)
+		if hasTenantPricing {
+			completionRatio = pricingNumberOr(tenantPricing, "CompletionRatio", ratio_setting.GetCompletionRatio(billingModelName))
+			cacheRatio = pricingNumberOr(tenantPricing, "CacheRatio", ratio_setting.DefaultCacheRatio)
+			cacheCreationRatio = pricingNumberOr(tenantPricing, "CreateCacheRatio", ratio_setting.DefaultCreateCacheRatio)
+			imageRatio = pricingNumberOr(tenantPricing, "ImageRatio", ratio_setting.DefaultImageRatio)
+			audioRatio = pricingNumberOr(tenantPricing, "AudioRatio", 1)
+			audioCompletionRatio = pricingNumberOr(tenantPricing, "AudioCompletionRatio", 1)
+		} else {
+			completionRatio = ratio_setting.GetCompletionRatio(billingModelName)
+			cacheRatio, _ = ratio_setting.GetCacheRatio(billingModelName)
+			cacheCreationRatio, _ = ratio_setting.GetCreateCacheRatio(billingModelName)
+			imageRatio, _ = ratio_setting.GetImageRatio(billingModelName)
+			audioRatio = ratio_setting.GetAudioRatio(billingModelName)
+			audioCompletionRatio = ratio_setting.GetAudioCompletionRatio(billingModelName)
+		}
 		cacheCreationRatio5m = cacheCreationRatio
 		// 固定1h和5min缓存写入价格的比例
 		cacheCreationRatio1h = cacheCreationRatio * hosttypes.ClaudeCacheCreation1hMultiplier
 		cacheCreationRatio12h = cacheCreationRatio * hosttypes.OpenAICacheCreation12hMultiplier
-		imageRatio, _ = ratio_setting.GetImageRatio(billingModelName)
-		audioRatio = ratio_setting.GetAudioRatio(billingModelName)
-		audioCompletionRatio = ratio_setting.GetAudioCompletionRatio(billingModelName)
 		ratio := modelRatio * groupRatioInfo.GroupRatio
 		quota, err := common.QuotaFromFloatStrict(preConsumedTokens * ratio)
 		if err != nil {
@@ -212,26 +352,46 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hosttypes.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
+	tenant := TenantContextFromGin(c)
 
-	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)
-	usePrice := success
+	var modelPrice float64
+	var usePrice bool
 	var modelRatio float64
-
-	if !success {
-		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]
-		if ok {
-			modelPrice = defaultPrice
-			usePrice = true
+	if tenantPricing, hasTenantPricing := model.TenantEffectiveModelPricing(tenant, info.OriginModelName); hasTenantPricing {
+		if price, ok := pricingNumber(tenantPricing, "ModelPrice"); ok {
+			modelPrice, usePrice = price, true
 		} else {
 			var ratioSuccess bool
-			var matchName string
-			modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
+			modelRatio, ratioSuccess = pricingNumber(tenantPricing, "ModelRatio")
+			matchName := ratio_setting.FormatMatchingModelName(info.OriginModelName)
 			acceptUnsetRatio := false
 			if info.UserSetting.AcceptUnsetRatioModel {
 				acceptUnsetRatio = true
 			}
 			if !ratioSuccess && !acceptUnsetRatio {
 				return hosttypes.PriceData{}, modelPriceNotConfiguredError(c, matchName, info.UserId)
+			}
+		}
+	} else {
+		var success bool
+		modelPrice, success = ratio_setting.GetModelPrice(info.OriginModelName, true)
+		usePrice = success
+		if !success {
+			defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]
+			if ok {
+				modelPrice = defaultPrice
+				usePrice = true
+			} else {
+				var ratioSuccess bool
+				var matchName string
+				modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
+				acceptUnsetRatio := false
+				if info.UserSetting.AcceptUnsetRatioModel {
+					acceptUnsetRatio = true
+				}
+				if !ratioSuccess && !acceptUnsetRatio {
+					return hosttypes.PriceData{}, modelPriceNotConfiguredError(c, matchName, info.UserId)
+				}
 			}
 		}
 	}
@@ -292,6 +452,24 @@ func HasModelBillingConfig(modelName string) bool {
 	return ok && strings.TrimSpace(expr) != ""
 }
 
+// HasModelBillingConfigForTenant 判断租户上下文下模型是否存在可计费配置。
+// 租户为模型保存了定价时只看租户生效配置，未配置时回退公共配置。
+func HasModelBillingConfigForTenant(tenant *model.TenantContext, modelName string) bool {
+	if effective, ok := model.TenantEffectiveModelPricing(tenant, modelName); ok {
+		if _, hasPrice := pricingNumber(effective, "ModelPrice"); hasPrice {
+			return true
+		}
+		if _, hasRatio := pricingNumber(effective, "ModelRatio"); hasRatio {
+			return true
+		}
+		if pricingString(effective, "billing_setting.billing_mode") != billing_setting.BillingModeTieredExpr {
+			return false
+		}
+		return strings.TrimSpace(pricingString(effective, "billing_setting.billing_expr")) != ""
+	}
+	return HasModelBillingConfig(modelName)
+}
+
 // HasPriceOrRatioEntry reports whether name has a configured price, ratio, or
 // tiered billing-mode entry after a single wildcard normalization. Self-use
 // fallback does not count as a configured ratio.
@@ -306,7 +484,7 @@ func HasPriceOrRatioEntry(name string) bool {
 	return billing_setting.GetBillingMode(formatted) == billing_setting.BillingModeTieredExpr
 }
 
-func resolveBillingModelName(origin string) string {
+func resolveBillingModelName(tenant *model.TenantContext, origin string) string {
 	var candidates []string
 	if !reasoning.ParseModelModifiers(origin).HasModifiers() {
 		candidates = append(candidates, origin)
@@ -330,7 +508,8 @@ func resolveBillingModelName(origin string) string {
 			continue
 		}
 		seen[name] = struct{}{}
-		if HasPriceOrRatioEntry(name) {
+		_, tenantConfigured := model.TenantModelPricing(tenant, name)
+		if tenantConfigured || HasPriceOrRatioEntry(name) {
 			matched = name
 			break
 		}
@@ -341,8 +520,8 @@ func resolveBillingModelName(origin string) string {
 	return matched
 }
 
-func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo) (hosttypes.PriceData, error) {
-	exprStr, ok := billing_setting.GetBillingExpr(billingModelName)
+func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo, tenant *model.TenantContext) (hosttypes.PriceData, error) {
+	exprStr, ok := TenantBillingExpr(tenant, billingModelName)
 	if !ok {
 		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
 	}
@@ -356,14 +535,14 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 	if endpoint, ok := value.(jsplugin.PinnedEndpoint); ok && !fixedPricing {
 		for _, candidate := range endpoint.Candidates {
 			pluginKey := candidate.Plugin.Meta.Key
-			if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.Model); overridden {
+			if _, overridden := TenantPluginBillingExpr(tenant, pluginKey, endpoint.Model); overridden {
 				continue
 			}
-			if _, overridden := billing_setting.GetPluginBillingExpr(pluginKey, endpoint.MappedModel); endpoint.MappedModel != "" && overridden {
+			if _, overridden := TenantPluginBillingExpr(tenant, pluginKey, endpoint.MappedModel); endpoint.MappedModel != "" && overridden {
 				continue
 			}
 			taskBillingModel := endpoint.Model
-			if billing_setting.GetBillingMode(taskBillingModel) != billing_setting.BillingModeTieredExpr {
+			if TenantBillingMode(tenant, taskBillingModel) != billing_setting.BillingModeTieredExpr {
 				taskBillingModel = endpoint.MappedModel
 			}
 			// Task expressions return USD; ordinary expressions return USD *

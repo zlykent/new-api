@@ -71,6 +71,8 @@ import {
 import { getPaymentErrorTranslation } from '@/features/wallet/lib/payment'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createPlan,
@@ -103,7 +105,11 @@ export function SubscriptionsMutateDrawer({
 }: Props) {
   const { t } = useTranslation()
   const isEdit = !!currentRow?.plan?.id
-  const defaultScope = useDefaultResourceScope()
+  // Waffo Pancake 产品目录与自动创建属于全局支付网关配置，仅 root 可访问
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
+  const defaultResourceScope = useDefaultResourceScope()
   const { triggerRefresh } = useSubscriptions()
   const { meta: currencyMeta } = getCurrencyDisplay()
   const tokensOnly = currencyMeta.kind === 'tokens'
@@ -137,36 +143,42 @@ export function SubscriptionsMutateDrawer({
           }
         })
         .catch(() => {})
-      // Best-effort — empty list still lets the operator use "+ Create".
-      listWaffoPancakeSubscriptionProductOptions()
-        .then((res) => {
-          if (
-            res.message === 'success' &&
-            typeof res.data === 'object' &&
-            res.data &&
-            Array.isArray((res.data as { products?: unknown }).products)
-          ) {
-            setPancakeProducts(
-              (res.data as { products: typeof pancakeProducts }).products
-            )
-          } else {
-            setPancakeProducts([])
-          }
-        })
-        .catch(() => setPancakeProducts([]))
+      // 仅 root 可拉取 Waffo Pancake 产品目录，其他管理员手动填写产品 ID
+      if (isRoot) {
+        // Best-effort — empty list still lets the operator use "+ Create".
+        listWaffoPancakeSubscriptionProductOptions()
+          .then((res) => {
+            if (
+              res.message === 'success' &&
+              typeof res.data === 'object' &&
+              res.data &&
+              Array.isArray((res.data as { products?: unknown }).products)
+            ) {
+              setPancakeProducts(
+                (res.data as { products: typeof pancakeProducts }).products
+              )
+            } else {
+              setPancakeProducts([])
+            }
+          })
+          .catch(() => setPancakeProducts([]))
+      } else {
+        setPancakeProducts([])
+      }
     }
-  }, [open, currentRow, form])
+  }, [open, currentRow, form, isRoot])
 
   const durationUnit = form.watch('duration_unit')
   const resetPeriod = form.watch('quota_reset_period')
   const ownerScope = form.watch('owner_scope')
   useApplyDefaultResourceScope({
     active: open && !isEdit,
-    defaultScope,
+    defaultScope: defaultResourceScope.scope,
+    defaultOwnerId: defaultResourceScope.ownerId,
     scope: ownerScope,
-    onApply: (nextScope) => {
+    onApply: (nextScope, nextOwnerId) => {
       form.setValue('owner_scope', nextScope, { shouldDirty: false })
-      form.setValue('owner_id', 0, { shouldDirty: false })
+      form.setValue('owner_id', nextOwnerId, { shouldDirty: false })
     },
   })
   // Gate "+ Create on Pancake" on the same checks the mint handler runs.
@@ -817,6 +829,18 @@ export function SubscriptionsMutateDrawer({
                 control={form.control}
                 name='waffo_pancake_product_id'
                 render={({ field }) => {
+                  // 非 root 无法读取产品目录或调用自动创建接口，改为手动填写产品 ID
+                  if (!isRoot) {
+                    return (
+                      <FormItem>
+                        <FormLabel>Waffo Pancake Product ID</FormLabel>
+                        <FormControl>
+                          <Input {...field} placeholder='PROD_...' />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )
+                  }
                   // Raw-ID fallback for IDs not yet in the catalog.
                   const items = pancakeProducts.map((p) => ({
                     value: p.id,

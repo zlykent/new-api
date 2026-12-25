@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -56,6 +60,7 @@ func setupTenantTestDB(t *testing.T) *gorm.DB {
 		&model.SystemTask{},
 		&model.Organization{},
 		&model.OrganizationMember{},
+		&model.OrganizationInvitation{},
 		&model.Team{},
 		&model.TeamMember{},
 		&model.Project{},
@@ -65,6 +70,14 @@ func setupTenantTestDB(t *testing.T) *gorm.DB {
 		&model.Redemption{},
 		&model.AuditLog{},
 		&model.Log{},
+		&model.UserSession{},
+		&model.UserAccessToken{},
+		&model.AuthFlow{},
+		&model.TwoFA{},
+		&model.TwoFABackupCode{},
+		&model.PasskeyCredential{},
+		&model.ExternalIdentityClaim{},
+		&model.UserOAuthBinding{},
 	))
 	model.InvalidatePricingCache()
 	t.Cleanup(func() {
@@ -202,6 +215,14 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 		require.NoError(t, db.First(&org, id).Error)
 		return org
 	}
+	loadAllocationGrants := func(orgID int) []model.TenantQuotaGrant {
+		t.Helper()
+		var grants []model.TenantQuotaGrant
+		require.NoError(t, db.Where("target_type = ? AND target_id = ? AND kind = ? AND source_type = ?",
+			model.TenantQuotaTargetOrganization, orgID, model.TenantQuotaGrantKindAllocation, model.TenantQuotaSourceSystem).
+			Order("id asc").Find(&grants).Error)
+		return grants
+	}
 
 	_, recorder := callTenantHandler(t, http.MethodPost, "/api/organization/", map[string]any{"name": "Denied"}, orgAdmin.Id, CreateOrganization)
 	requireTenantAPIFailure(t, recorder, http.StatusForbidden, "Permission denied")
@@ -228,6 +249,7 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	assert.Equal(t, "Acme Inc", acme.DisplayName)
 	assert.Equal(t, model.TenantStatusEnabled, acme.Status)
 	assert.Equal(t, int64(1000), acme.MaxBudget)
+	assert.Equal(t, int64(1000), acme.Quota)
 	assert.Equal(t, "30d", acme.BudgetDuration)
 	assert.Equal(t, 60, acme.RpmLimit)
 	assert.Equal(t, int64(100000), acme.TpmLimit)
@@ -258,6 +280,11 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	storedGpt4o, ok := stored.ModelCustomParams["gpt-4o"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "us", storedGpt4o["region"])
+	assert.Equal(t, int64(1000), stored.Quota)
+	acmeGrants := loadAllocationGrants(acme.Id)
+	require.Len(t, acmeGrants, 1)
+	assert.Equal(t, int64(1000), acmeGrants[0].Amount)
+	assert.Equal(t, root.Id, acmeGrants[0].CreatedBy)
 
 	_, recorder = callTenantHandler(t, http.MethodPost, "/api/organization/", map[string]any{
 		"name":       "ZeroOrg",
@@ -271,6 +298,9 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	storedZero := loadOrganization(zeroOrg.Id)
 	assert.Equal(t, model.TenantStatusBlocked, storedZero.Status)
 	assert.Equal(t, int64(0), storedZero.MaxBudget)
+	assert.Equal(t, int64(0), zeroOrg.Quota)
+	assert.Equal(t, int64(0), storedZero.Quota)
+	assert.Empty(t, loadAllocationGrants(zeroOrg.Id))
 
 	// 另一个组织的成员保留给一用户一组织校验使用。
 	zeroOrgParam := gin.Param{Key: "id", Value: strconv.Itoa(zeroOrg.Id)}
@@ -459,7 +489,8 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/1", map[string]any{"display_name": "Nope"}, outsider.Id, UpdateOrganization, acmeParam)
 	requireTenantAPIFailure(t, recorder, http.StatusNotFound, "Organization not found")
 
-	// 组织管理仅 root 可用：普通管理员与组织管理员只能做成员管理，不能修改组织设置。
+	// 组织设置仅 root 可修改；非 root 全局管理员、组织管理员与成员不能修改组织设置，
+	// 组织管理员额外可维护本组织在模型页保存的自有模型自定义参数。
 	_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/1", map[string]any{"display_name": "Nope"}, admin.Id, UpdateOrganization, acmeParam)
 	requireTenantAPIFailure(t, recorder, http.StatusForbidden, "Permission denied")
 	_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/1", map[string]any{
@@ -503,6 +534,7 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 		{name: "models", body: map[string]any{"models": []string{"gpt-4o"}}},
 		{name: "status", body: map[string]any{"status": 0}},
 		{name: "custom params", body: map[string]any{"custom_params": map[string]any{"tier": "org-2"}}},
+		{name: "model custom params", body: map[string]any{"model_custom_params": map[string]any{"gpt-4o": map[string]any{"region": "eu"}}}},
 		{name: "remark", body: map[string]any{"remark": "org admin remark"}},
 	} {
 		t.Run("org admin restricted/"+tc.name, func(t *testing.T) {
@@ -510,6 +542,27 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 			requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
 		})
 	}
+
+	// 组织管理员可在模型页为公共模型保存本组织自有参数，不修改分配参数，也不新增模型记录。
+	var modelsBefore, modelsAfter int64
+	require.NoError(t, db.Model(&model.Model{}).Count(&modelsBefore).Error)
+	_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/1", map[string]any{
+		"name":                    "Acme",
+		"own_model_custom_params": map[string]any{"gpt-4o": map[string]any{"tier": "org-own"}},
+	}, orgAdmin.Id, UpdateOrganization, acmeParam)
+	requireTenantAPISuccess(t, recorder, nil)
+	require.NoError(t, db.Model(&model.Model{}).Count(&modelsAfter).Error)
+	assert.Equal(t, modelsBefore, modelsAfter)
+	stored = loadOrganization(acme.Id)
+	assert.Equal(t, map[string]any{"tier": "org-own"}, stored.OwnModelCustomParams["gpt-4o"])
+	storedGpt4o, ok = stored.ModelCustomParams["gpt-4o"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "us", storedGpt4o["region"])
+	assert.Equal(t, "org", stored.CustomParams["tier"])
+	assert.Equal(t, "head org", stored.Remark)
+	assert.Equal(t, 60, stored.RpmLimit)
+	assert.Equal(t, int64(1000), stored.Quota)
+	assert.Len(t, loadAllocationGrants(acme.Id), 1)
 
 	_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/1", map[string]any{
 		"name":             "Acme2",
@@ -530,7 +583,9 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	assert.Equal(t, "Acme2", updatedOrg.Name)
 	assert.Equal(t, "Acme Two", updatedOrg.DisplayName)
 	assert.Equal(t, model.StringList{"gpt-4o"}, updatedOrg.Models)
+	assert.Equal(t, int64(1200), updatedOrg.MaxBudget)
 	assert.Equal(t, "12h", updatedOrg.BudgetDuration)
+	assert.Equal(t, int64(1200), updatedOrg.Quota)
 	assert.Equal(t, model.ModelLimitMap{"gpt-4o": 20}, updatedOrg.ModelRpmLimits)
 	assert.Equal(t, model.ModelLimitMap{"gpt-4o": 20000}, updatedOrg.ModelTpmLimits)
 	assert.Empty(t, updatedOrg.CustomParams)
@@ -540,6 +595,7 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	assert.Equal(t, "Acme Two", stored.DisplayName)
 	assert.Equal(t, model.StringList{"gpt-4o"}, stored.Models)
 	assert.Equal(t, int64(1200), stored.MaxBudget)
+	assert.Equal(t, int64(1200), stored.Quota)
 	assert.Equal(t, "12h", stored.BudgetDuration)
 	assert.Equal(t, int64(0), stored.BudgetResetAt)
 	assert.Equal(t, 30, stored.RpmLimit)
@@ -548,6 +604,11 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 	assert.Equal(t, model.ModelLimitMap{"gpt-4o": 20000}, stored.ModelTpmLimits)
 	assert.Empty(t, stored.CustomParams)
 	assert.Equal(t, "final", stored.Remark)
+	acmeGrants = loadAllocationGrants(acme.Id)
+	require.Len(t, acmeGrants, 2)
+	assert.Equal(t, int64(1000), acmeGrants[0].Amount)
+	assert.Equal(t, int64(200), acmeGrants[1].Amount)
+	assert.Equal(t, root.Id, acmeGrants[1].CreatedBy)
 
 	// 更新时排除自身，大小写不同的本组织标识不会与自身冲突。
 	_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/1", map[string]any{"name": "ACME2"}, root.Id, UpdateOrganization, acmeParam)
@@ -577,6 +638,7 @@ func TestTenantOrganizationCRUDAndRoles(t *testing.T) {
 		{name: "negative model tpm", body: map[string]any{"model_tpm_limits": map[string]any{"gpt-4o": -1}}, want: "Model limits cannot be negative"},
 		{name: "bad status", body: map[string]any{"status": 5}, want: "Invalid status"},
 		{name: "bad duration", body: map[string]any{"budget_duration": "oops"}, want: "Invalid budget duration"},
+		{name: "bad own model custom params", body: map[string]any{"own_model_custom_params": map[string]any{"gpt-4o": "bad"}}, want: "Model custom params must be JSON objects keyed by model name"},
 	} {
 		t.Run("update validation/"+tc.name, func(t *testing.T) {
 			_, rec := callTenantHandler(t, http.MethodPut, "/api/organization/1", tc.body, root.Id, UpdateOrganization, acmeParam)
@@ -1351,20 +1413,23 @@ func TestTenantTeamHierarchyAndMembers(t *testing.T) {
 	}
 
 	_, recorder = callTenantHandler(t, http.MethodPut, teamTarget, map[string]any{
-		"name":               "Core",
-		"display_name":       "Core Team",
-		"team_member_budget": 100,
-		"max_budget":         500,
-		"custom_params":      map[string]any{"team": "core-2"},
-		"remark":             "team admin remark",
+		"name":                    "Core",
+		"display_name":            "Core Team",
+		"team_member_budget":      100,
+		"max_budget":              500,
+		"custom_params":           map[string]any{"team": "core-2"},
+		"own_model_custom_params": map[string]any{"gpt-4o": map[string]any{"tier": "team-own"}},
+		"remark":                  "team admin remark",
 	}, teamAdmin.Id, UpdateTeam, coreParam)
 	var teamResp tenantTeamPayload
 	requireTenantAPISuccess(t, recorder, &teamResp)
 	assert.Equal(t, "core-2", teamResp.CustomParams["team"])
+	assert.Equal(t, map[string]any{"tier": "team-own"}, teamResp.OwnModelCustomParams["gpt-4o"])
 	assert.Equal(t, "team admin remark", teamResp.Remark)
 	storedTeam = model.Team{}
 	require.NoError(t, db.First(&storedTeam, core.Id).Error)
 	assert.Equal(t, "core-2", storedTeam.CustomParams["team"])
+	assert.Equal(t, map[string]any{"tier": "team-own"}, storedTeam.OwnModelCustomParams["gpt-4o"])
 	assert.Equal(t, "team admin remark", storedTeam.Remark)
 	assert.Equal(t, int64(500), storedTeam.MaxBudget)
 	assert.Equal(t, model.StringList{"gpt-4o"}, storedTeam.Models)
@@ -1985,31 +2050,33 @@ func TestTenantPolicyHelpers(t *testing.T) {
 
 	t.Run("policyChangesOutside", func(t *testing.T) {
 		policy := &model.TenantPolicy{
-			Status:            1,
-			Models:            model.StringList{"a"},
-			MaxBudget:         10,
-			BudgetDuration:    "30d",
-			RpmLimit:          5,
-			TpmLimit:          50,
-			ModelRpmLimits:    model.ModelLimitMap{"gpt-4o": 5},
-			ModelTpmLimits:    model.ModelLimitMap{"gpt-4o": 500},
-			CustomParams:      model.JSONObject{"x": "1"},
-			ModelCustomParams: model.JSONObject{"gpt-4o": map[string]any{"tier": "base"}},
-			Remark:            "r",
+			Status:               1,
+			Models:               model.StringList{"a"},
+			MaxBudget:            10,
+			BudgetDuration:       "30d",
+			RpmLimit:             5,
+			TpmLimit:             50,
+			ModelRpmLimits:       model.ModelLimitMap{"gpt-4o": 5},
+			ModelTpmLimits:       model.ModelLimitMap{"gpt-4o": 500},
+			CustomParams:         model.JSONObject{"x": "1"},
+			ModelCustomParams:    model.JSONObject{"gpt-4o": map[string]any{"tier": "base"}},
+			OwnModelCustomParams: model.JSONObject{"gpt-4o": map[string]any{"tier": "own"}},
+			Remark:               "r",
 		}
 		allowed := map[string]bool{"custom_params": true, "model_custom_params": true, "remark": true}
 		same := tenantPolicyInput{
-			Status:            tenantPtr(1),
-			Models:            tenantPtr(model.StringList{"a"}),
-			MaxBudget:         tenantPtr(int64(10)),
-			BudgetDuration:    tenantPtr(" 30D "),
-			RpmLimit:          tenantPtr(5),
-			TpmLimit:          tenantPtr(int64(50)),
-			ModelRpmLimits:    tenantPtr(model.ModelLimitMap{"gpt-4o": 5}),
-			ModelTpmLimits:    tenantPtr(model.ModelLimitMap{"gpt-4o": 500}),
-			CustomParams:      tenantPtr(model.JSONObject{"x": "1"}),
-			ModelCustomParams: tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "base"}}),
-			Remark:            tenantPtr("r"),
+			Status:               tenantPtr(1),
+			Models:               tenantPtr(model.StringList{"a"}),
+			MaxBudget:            tenantPtr(int64(10)),
+			BudgetDuration:       tenantPtr(" 30D "),
+			RpmLimit:             tenantPtr(5),
+			TpmLimit:             tenantPtr(int64(50)),
+			ModelRpmLimits:       tenantPtr(model.ModelLimitMap{"gpt-4o": 5}),
+			ModelTpmLimits:       tenantPtr(model.ModelLimitMap{"gpt-4o": 500}),
+			CustomParams:         tenantPtr(model.JSONObject{"x": "1"}),
+			ModelCustomParams:    tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "base"}}),
+			OwnModelCustomParams: tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "own"}}),
+			Remark:               tenantPtr("r"),
 		}
 		assert.False(t, same.policyChangesOutside(policy, allowed))
 		assert.False(t, same.policyChangesOutside(policy, map[string]bool{}))
@@ -2039,6 +2106,8 @@ func TestTenantPolicyHelpers(t *testing.T) {
 			{name: "custom params denied", input: tenantPolicyInput{CustomParams: tenantPtr(model.JSONObject{"x": "2"})}, allow: map[string]bool{"remark": true}, expect: true},
 			{name: "model custom params allowed", input: tenantPolicyInput{ModelCustomParams: tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "pro"}})}, allow: map[string]bool{"model_custom_params": true}, expect: false},
 			{name: "model custom params denied", input: tenantPolicyInput{ModelCustomParams: tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "pro"}})}, allow: map[string]bool{"remark": true}, expect: true},
+			{name: "own model custom params allowed", input: tenantPolicyInput{OwnModelCustomParams: tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "next"}})}, allow: map[string]bool{"own_model_custom_params": true}, expect: false},
+			{name: "own model custom params denied", input: tenantPolicyInput{OwnModelCustomParams: tenantPtr(model.JSONObject{"gpt-4o": map[string]any{"tier": "next"}})}, allow: map[string]bool{"remark": true}, expect: true},
 		} {
 			assert.Equal(t, tc.expect, tc.input.policyChangesOutside(policy, tc.allow), tc.name)
 		}
@@ -2437,12 +2506,459 @@ func TestTenantModelInfoEndpoints(t *testing.T) {
 		assert.Equal(t, "model_not_found", payload.Error.Code)
 	})
 
-	t.Run("MergeTenantCustomParamsDoesNotMutateBase", func(t *testing.T) {
-		baseCopy := model.JSONObject{"tier": "base"}
-		merged := mergeTenantCustomParams(baseCopy, tenantCtx, "gpt-4o")
+	t.Run("MergeModelInfoLayersDoesNotMutateLayers", func(t *testing.T) {
+		layers := &model.ModelMetadataLayers{
+			Public: map[string]*model.Model{
+				"gpt-4o": {ModelInfo: model.JSONObject{"tier": "base"}},
+			},
+		}
+		merged := mergeModelInfoLayers(layers, tenantCtx, "gpt-4o")
 		assert.Equal(t, "project", merged["tier"])
 		assert.Equal(t, "ap", merged["region"])
-		assert.Equal(t, model.JSONObject{"tier": "base"}, baseCopy)
+		assert.Equal(t, model.JSONObject{"tier": "base"}, layers.Public["gpt-4o"].ModelInfo)
+	})
+}
+
+func TestTenantModelInfoLayeredMergeWithRecords(t *testing.T) {
+	db := setupTenantTestDB(t)
+	withSelfUseModeEnabled(t)
+	root := seedTenantUser(t, db, "layer-root", common.RoleRootUser)
+
+	org := model.Organization{
+		Name: "LayerOrg",
+		TenantPolicy: model.TenantPolicy{
+			Status: model.TenantStatusEnabled,
+			CustomParams: model.JSONObject{
+				"shared":     "org-global",
+				"tier":       "org-global",
+				"org_global": "org",
+			},
+			ModelCustomParams: model.JSONObject{
+				"gpt-4o": map[string]any{"shared": "org-model", "org_model": "org"},
+			},
+		},
+		CreatedBy: root.Id,
+	}
+	require.NoError(t, db.Create(&org).Error)
+	team := model.Team{
+		OrganizationId: org.Id,
+		Name:           "LayerTeam",
+		OwnerId:        root.Id,
+		TenantPolicy: model.TenantPolicy{
+			Status: model.TenantStatusEnabled,
+			CustomParams: model.JSONObject{
+				"tier":        "team-global",
+				"team_order":  "global",
+				"team_global": "team",
+			},
+			ModelCustomParams: model.JSONObject{
+				"gpt-4o": map[string]any{"team_order": "model", "team_model": "team"},
+			},
+		},
+		CreatedBy: root.Id,
+	}
+	require.NoError(t, db.Create(&team).Error)
+	project := model.Project{
+		TeamId:  team.Id,
+		Name:    "LayerProject",
+		OwnerId: root.Id,
+		TenantPolicy: model.TenantPolicy{
+			Status: model.TenantStatusEnabled,
+			CustomParams: model.JSONObject{
+				"tier":           "project-global",
+				"project_global": "project",
+			},
+			ModelCustomParams: model.JSONObject{
+				"gpt-4o": map[string]any{"project_model": "project"},
+			},
+		},
+		CreatedBy: root.Id,
+	}
+	require.NoError(t, db.Create(&project).Error)
+
+	require.NoError(t, db.Create(&model.Channel{
+		Id:     1,
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "layer-key",
+		Status: common.ChannelStatusEnabled,
+		Name:   "layer-channel",
+		Group:  "default",
+		Models: "gpt-4o",
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true,
+	}).Error)
+	model.InvalidatePricingCache()
+
+	publicRecord := model.Model{
+		ModelName: "gpt-4o", Description: "public desc", Status: 1, SyncOfficial: 1,
+		ModelInfo: model.JSONObject{"shared": "public", "public_only": "public", "tier": "public"},
+	}
+	require.NoError(t, db.Create(&publicRecord).Error)
+	orgRecord := model.Model{
+		ModelName: "gpt-4o", Description: "org desc", Status: 1, SyncOfficial: 1,
+		ModelInfo:     model.JSONObject{"shared": "org-record", "org_record": "org"},
+		ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeOrganization, OwnerId: org.Id},
+	}
+	require.NoError(t, db.Create(&orgRecord).Error)
+	teamRecord := model.Model{
+		ModelName: "gpt-4o", Description: "team desc", Status: 1, SyncOfficial: 1,
+		ModelInfo:     model.JSONObject{"shared": "team-record", "team_record": "team", "team_order": "record"},
+		ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeTeam, OwnerId: team.Id},
+	}
+	require.NoError(t, db.Create(&teamRecord).Error)
+
+	fetchInfo := func(tenant *model.TenantContext) []tenantModelInfoItemPayload {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/model/info", nil)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(ctx, constant.ContextKeyTenantInfo, tenant)
+		GetModelInfo(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var items []tenantModelInfoItemPayload
+		requireTenantAPISuccess(t, recorder, &items)
+		return items
+	}
+
+	orgOnly := &model.TenantContext{OrganizationId: org.Id, Organization: &org}
+	items := fetchInfo(orgOnly)
+	require.Len(t, items, 1)
+	assert.Equal(t, "gpt-4o", items[0].ModelName)
+	// 系统管理员分配给组织的参数低于组织管理员设置的组织模型记录，同键由记录覆盖。
+	assert.Equal(t, map[string]any{
+		"public_only": "public",
+		"org_record":  "org",
+		"org_global":  "org",
+		"org_model":   "org",
+		"shared":      "org-record",
+		"tier":        "org-global",
+	}, items[0].ModelInfo)
+	assert.Equal(t, "org desc", items[0].Metadata.Description)
+
+	full := &model.TenantContext{
+		OrganizationId: org.Id,
+		TeamId:         team.Id,
+		ProjectId:      project.Id,
+		Organization:   &org,
+		Team:           &team,
+		Project:        &project,
+	}
+	items = fetchInfo(full)
+	require.Len(t, items, 1)
+	assert.Equal(t, "gpt-4o", items[0].ModelName)
+	// 每个层级先合并该层分配参数（按模型参数覆盖该层全局参数），再由该层归属模型记录覆盖；
+	// 团队、项目越靠近用户，优先级越高。
+	assert.Equal(t, map[string]any{
+		"public_only":    "public",
+		"org_record":     "org",
+		"org_global":     "org",
+		"org_model":      "org",
+		"team_record":    "team",
+		"team_global":    "team",
+		"team_model":     "team",
+		"project_global": "project",
+		"project_model":  "project",
+		"shared":         "team-record",
+		"team_order":     "record",
+		"tier":           "project-global",
+	}, items[0].ModelInfo)
+	assert.Equal(t, "team desc", items[0].Metadata.Description)
+	assert.Equal(t, 0, items[0].Metadata.Id)
+}
+
+func TestTenantModelCustomParamsStayIndependent(t *testing.T) {
+	t.Run("model record edits keep tenant params untouched", func(t *testing.T) {
+		db := setupTenantTestDB(t)
+		root := seedTenantUser(t, db, "independent-model-root", common.RoleRootUser)
+		assigned := model.JSONObject{
+			"gpt-4o":     map[string]any{"tier": "assigned", "shared": "assigned"},
+			"keep-model": map[string]any{"keep": "yes"},
+		}
+		org := model.Organization{
+			Name:         "IndependentModelOrg",
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, ModelCustomParams: assigned},
+			CreatedBy:    root.Id,
+		}
+		require.NoError(t, db.Create(&org).Error)
+		otherOrg := model.Organization{
+			Name:         "IndependentModelOtherOrg",
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled},
+			CreatedBy:    root.Id,
+		}
+		require.NoError(t, db.Create(&otherOrg).Error)
+
+		loadOrg := func(id int) model.Organization {
+			t.Helper()
+			var stored model.Organization
+			require.NoError(t, db.First(&stored, id).Error)
+			return stored
+		}
+		requireAssignedUntouched := func() {
+			t.Helper()
+			assert.Equal(t, assigned, loadOrg(org.Id).ModelCustomParams)
+		}
+		create := func(payload map[string]any) model.Model {
+			t.Helper()
+			_, recorder := callTenantHandler(t, http.MethodPost, "/api/models/", payload, root.Id, CreateModelMeta)
+			var created model.Model
+			requireTenantAPISuccess(t, recorder, &created)
+			return created
+		}
+		update := func(payload map[string]any) model.Model {
+			t.Helper()
+			_, recorder := callTenantHandler(t, http.MethodPut, "/api/model/", payload, root.Id, UpdateModelMeta)
+			var updated model.Model
+			requireTenantAPISuccess(t, recorder, &updated)
+			return updated
+		}
+
+		created := create(map[string]any{
+			"model_name": "gpt-4o", "description": "org override", "status": 1, "sync_official": 1,
+			"model_info":  map[string]any{"tier": "org", "shared": "record"},
+			"owner_scope": model.ResourceScopeOrganization, "owner_id": org.Id,
+		})
+		assert.Equal(t, model.JSONObject{"tier": "org", "shared": "record"}, created.ModelInfo)
+		requireAssignedUntouched()
+
+		// 省略 model_info 的更新保留记录自身参数。
+		updated := update(map[string]any{
+			"id": created.Id, "model_name": "gpt-4o", "description": "renamed", "status": 1, "sync_official": 1,
+		})
+		assert.Equal(t, model.JSONObject{"tier": "org", "shared": "record"}, updated.ModelInfo)
+		requireAssignedUntouched()
+
+		updated = update(map[string]any{
+			"id": created.Id, "model_name": "gpt-4o", "description": "updated", "status": 1, "sync_official": 1,
+			"model_info": map[string]any{"tier": "org", "shared": "updated"},
+		})
+		assert.Equal(t, model.JSONObject{"tier": "org", "shared": "updated"}, updated.ModelInfo)
+		requireAssignedUntouched()
+
+		// 显式传空对象只清空记录自身参数，不影响组织分配的参数。
+		cleared := update(map[string]any{
+			"id": created.Id, "model_name": "gpt-4o", "description": "cleared", "status": 1, "sync_official": 1,
+			"model_info": map[string]any{},
+		})
+		assert.Empty(t, cleared.ModelInfo)
+		requireAssignedUntouched()
+
+		// 迁移并改名不修改新旧组织的分配参数。
+		moveRecord := create(map[string]any{
+			"model_name": "move-model", "description": "move", "status": 1, "sync_official": 1,
+			"model_info":  map[string]any{"move": "yes"},
+			"owner_scope": model.ResourceScopeOrganization, "owner_id": org.Id,
+		})
+		moved := update(map[string]any{
+			"id": moveRecord.Id, "model_name": "moved-model", "description": "moved", "status": 1, "sync_official": 1,
+			"owner_scope": model.ResourceScopeOrganization, "owner_id": otherOrg.Id,
+		})
+		assert.Equal(t, model.ResourceScopeOrganization, moved.OwnerScope)
+		assert.Equal(t, otherOrg.Id, moved.OwnerId)
+		var storedMoved model.Model
+		require.NoError(t, db.First(&storedMoved, moveRecord.Id).Error)
+		assert.Equal(t, "moved-model", storedMoved.ModelName)
+		assert.Equal(t, model.JSONObject{"move": "yes"}, storedMoved.ModelInfo)
+		requireAssignedUntouched()
+		assert.Empty(t, loadOrg(otherOrg.Id).ModelCustomParams)
+
+		_, recorder := callTenantHandler(t, http.MethodDelete, "/api/models/"+strconv.Itoa(created.Id), nil, root.Id, DeleteModelMeta, gin.Param{Key: "id", Value: strconv.Itoa(created.Id)})
+		requireTenantAPISuccess(t, recorder, nil)
+		requireAssignedUntouched()
+	})
+
+	t.Run("entity policy updates keep model records untouched", func(t *testing.T) {
+		db := setupTenantTestDB(t)
+		root := seedTenantUser(t, db, "independent-entity-root", common.RoleRootUser)
+		org := model.Organization{
+			Name:         "IndependentPolicyOrg",
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled},
+			CreatedBy:    root.Id,
+		}
+		require.NoError(t, db.Create(&org).Error)
+		team := model.Team{
+			OrganizationId: org.Id, Name: "IndependentPolicyTeam", OwnerId: root.Id,
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled}, CreatedBy: root.Id,
+		}
+		require.NoError(t, db.Create(&team).Error)
+		project := model.Project{
+			TeamId: team.Id, Name: "IndependentPolicyProject", OwnerId: root.Id,
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled}, CreatedBy: root.Id,
+		}
+		require.NoError(t, db.Create(&project).Error)
+
+		orgRecord := model.Model{
+			ModelName: "gpt-4o", Description: "org", ModelInfo: model.JSONObject{"tier": "org-record"}, Status: 1, SyncOfficial: 1,
+			ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeOrganization, OwnerId: org.Id},
+		}
+		teamRecord := model.Model{
+			ModelName: "gpt-4o-mini", Description: "team", ModelInfo: model.JSONObject{"tier": "team-record"}, Status: 1, SyncOfficial: 1,
+			ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeTeam, OwnerId: team.Id},
+		}
+		projectRecord := model.Model{
+			ModelName: "claude-3", Description: "project", ModelInfo: model.JSONObject{"tier": "project-record"}, Status: 1, SyncOfficial: 1,
+			ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeProject, OwnerId: project.Id},
+		}
+		for _, record := range []*model.Model{&orgRecord, &teamRecord, &projectRecord} {
+			require.NoError(t, db.Create(record).Error)
+		}
+		loadModel := func(id int) model.Model {
+			t.Helper()
+			var stored model.Model
+			require.NoError(t, db.First(&stored, id).Error)
+			return stored
+		}
+
+		orgParam := gin.Param{Key: "id", Value: strconv.Itoa(org.Id)}
+		_, recorder := callTenantHandler(t, http.MethodPut, "/api/organization/"+strconv.Itoa(org.Id), map[string]any{
+			"model_custom_params": map[string]any{"gpt-4o": map[string]any{"tier": "org-assigned"}},
+		}, root.Id, UpdateOrganization, orgParam)
+		requireTenantAPISuccess(t, recorder, nil)
+		assert.Equal(t, model.JSONObject{"tier": "org-record"}, loadModel(orgRecord.Id).ModelInfo)
+		var storedOrg model.Organization
+		require.NoError(t, db.First(&storedOrg, org.Id).Error)
+		assert.Equal(t, map[string]any{"tier": "org-assigned"}, storedOrg.ModelCustomParams["gpt-4o"])
+
+		// 组织管理员在模型页保存的自有参数写入组织实体，不新增模型记录或改动组织模型记录。
+		orgAdmin := seedTenantUser(t, db, "independent-org-admin", common.RoleCommonUser)
+		require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: org.Id, UserId: orgAdmin.Id, Role: model.OrganizationRoleAdmin}).Error)
+		var modelsBefore, modelsAfter int64
+		require.NoError(t, db.Model(&model.Model{}).Count(&modelsBefore).Error)
+		_, recorder = callTenantHandler(t, http.MethodPut, "/api/organization/"+strconv.Itoa(org.Id), map[string]any{
+			"own_model_custom_params": map[string]any{"gpt-4o": map[string]any{"tier": "org-own"}},
+		}, orgAdmin.Id, UpdateOrganization, orgParam)
+		requireTenantAPISuccess(t, recorder, nil)
+		require.NoError(t, db.Model(&model.Model{}).Count(&modelsAfter).Error)
+		assert.Equal(t, modelsBefore, modelsAfter)
+		var ownOrg model.Organization
+		require.NoError(t, db.First(&ownOrg, org.Id).Error)
+		assert.Equal(t, map[string]any{"tier": "org-own"}, ownOrg.OwnModelCustomParams["gpt-4o"])
+		assert.Equal(t, map[string]any{"tier": "org-assigned"}, ownOrg.ModelCustomParams["gpt-4o"])
+		assert.Equal(t, model.JSONObject{"tier": "org-record"}, loadModel(orgRecord.Id).ModelInfo)
+
+		teamParam := gin.Param{Key: "id", Value: strconv.Itoa(team.Id)}
+		_, recorder = callTenantHandler(t, http.MethodPut, "/api/team/"+strconv.Itoa(team.Id), map[string]any{
+			"model_custom_params": map[string]any{"gpt-4o-mini": map[string]any{"tier": "team-param"}},
+		}, root.Id, UpdateTeam, teamParam)
+		requireTenantAPISuccess(t, recorder, nil)
+		assert.Equal(t, model.JSONObject{"tier": "team-record"}, loadModel(teamRecord.Id).ModelInfo)
+
+		projectParam := gin.Param{Key: "id", Value: strconv.Itoa(project.Id)}
+		_, recorder = callTenantHandler(t, http.MethodPut, "/api/project/"+strconv.Itoa(project.Id), map[string]any{
+			"model_custom_params": map[string]any{"claude-3": map[string]any{"tier": "project-param"}},
+		}, root.Id, UpdateProject, projectParam)
+		requireTenantAPISuccess(t, recorder, nil)
+		assert.Equal(t, model.JSONObject{"tier": "project-record"}, loadModel(projectRecord.Id).ModelInfo)
+		var storedProject model.Project
+		require.NoError(t, db.First(&storedProject, project.Id).Error)
+		assert.Equal(t, map[string]any{"tier": "project-param"}, storedProject.ModelCustomParams["claude-3"])
+
+		// 清空项目分配参数也不修改项目模型记录。
+		_, recorder = callTenantHandler(t, http.MethodPut, "/api/project/"+strconv.Itoa(project.Id), map[string]any{
+			"model_custom_params": map[string]any{},
+		}, root.Id, UpdateProject, projectParam)
+		requireTenantAPISuccess(t, recorder, nil)
+		assert.Equal(t, model.JSONObject{"tier": "project-record"}, loadModel(projectRecord.Id).ModelInfo)
+	})
+
+	t.Run("stored layers merge by priority at runtime", func(t *testing.T) {
+		db := setupTenantTestDB(t)
+		withSelfUseModeEnabled(t)
+		root := seedTenantUser(t, db, "priority-root", common.RoleRootUser)
+		org := model.Organization{
+			Name: "PriorityOrg",
+			TenantPolicy: model.TenantPolicy{
+				Status:               model.TenantStatusEnabled,
+				ModelCustomParams:    model.JSONObject{"gpt-4o": map[string]any{"a": 2, "org_assigned": "yes"}},
+				OwnModelCustomParams: model.JSONObject{"gpt-4o": map[string]any{"org_assigned": "own", "org_own": "yes"}},
+			},
+			CreatedBy: root.Id,
+		}
+		require.NoError(t, db.Create(&org).Error)
+		team := model.Team{
+			OrganizationId: org.Id, Name: "PriorityTeam", OwnerId: root.Id,
+			TenantPolicy: model.TenantPolicy{
+				Status:               model.TenantStatusEnabled,
+				ModelCustomParams:    model.JSONObject{"gpt-4o": map[string]any{"a": 4, "team_assigned": "yes"}},
+				OwnModelCustomParams: model.JSONObject{"gpt-4o": map[string]any{"team_assigned": "own", "team_own": "yes"}},
+			},
+			CreatedBy: root.Id,
+		}
+		require.NoError(t, db.Create(&team).Error)
+		project := model.Project{
+			TeamId: team.Id, Name: "PriorityProject", OwnerId: root.Id,
+			TenantPolicy: model.TenantPolicy{
+				Status:               model.TenantStatusEnabled,
+				ModelCustomParams:    model.JSONObject{"gpt-4o": map[string]any{"a": 6, "project_assigned": "yes"}},
+				OwnModelCustomParams: model.JSONObject{"gpt-4o": map[string]any{"project_assigned": "own", "project_own": "yes"}},
+			},
+			CreatedBy: root.Id,
+		}
+		require.NoError(t, db.Create(&project).Error)
+
+		require.NoError(t, db.Create(&model.Channel{
+			Id:     1,
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "priority-key",
+			Status: common.ChannelStatusEnabled,
+			Name:   "priority-channel",
+			Group:  "default",
+			Models: "gpt-4o",
+		}).Error)
+		require.NoError(t, db.Create(&model.Ability{
+			Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true,
+		}).Error)
+		model.InvalidatePricingCache()
+
+		records := []model.Model{
+			{ModelName: "gpt-4o", Description: "public", Status: 1, SyncOfficial: 1, ModelInfo: model.JSONObject{"a": 1, "b": 6}},
+			{ModelName: "gpt-4o", Description: "org", Status: 1, SyncOfficial: 1, ModelInfo: model.JSONObject{"a": 3, "org_record": "yes"},
+				ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeOrganization, OwnerId: org.Id}},
+			{ModelName: "gpt-4o", Description: "team", Status: 1, SyncOfficial: 1, ModelInfo: model.JSONObject{"a": 5},
+				ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeTeam, OwnerId: team.Id}},
+			{ModelName: "gpt-4o", Description: "project", Status: 1, SyncOfficial: 1, ModelInfo: model.JSONObject{"a": 7, "project_record": "yes"},
+				ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeProject, OwnerId: project.Id}},
+		}
+		for i := range records {
+			require.NoError(t, db.Create(&records[i]).Error)
+		}
+		// 写入各层记录不会修改实体上分配的参数。
+		var storedOrg model.Organization
+		require.NoError(t, db.First(&storedOrg, org.Id).Error)
+		assert.Equal(t, map[string]any{"a": float64(2), "org_assigned": "yes"}, storedOrg.ModelCustomParams["gpt-4o"])
+
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/model/info", nil)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(ctx, constant.ContextKeyTenantInfo, &model.TenantContext{
+			OrganizationId: org.Id,
+			TeamId:         team.Id,
+			ProjectId:      project.Id,
+			Organization:   &org,
+			Team:           &team,
+			Project:        &project,
+		})
+		GetModelInfo(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var items []tenantModelInfoItemPayload
+		requireTenantAPISuccess(t, recorder, &items)
+		require.Len(t, items, 1)
+		// 每层先应用系统管理员分配参数，再应用该层管理员自有参数，最后应用该层归属模型记录；
+		// 后应用的同键覆盖前面的值并保留其余键，团队、项目越靠近用户优先级越高。
+		assert.Equal(t, map[string]any{
+			"a":                float64(7),
+			"b":                float64(6),
+			"org_assigned":     "own",
+			"org_own":          "yes",
+			"org_record":       "yes",
+			"team_assigned":    "own",
+			"team_own":         "yes",
+			"project_assigned": "own",
+			"project_own":      "yes",
+			"project_record":   "yes",
+		}, items[0].ModelInfo)
 	})
 }
 
@@ -2964,17 +3480,21 @@ type tenantQuotaBalancePayload struct {
 }
 
 type tenantQuotaSummaryPayload struct {
-	TargetType string                    `json:"target_type"`
-	TargetId   int                       `json:"target_id"`
-	Quota      int64                     `json:"quota"`
-	QuotaOut   int64                     `json:"quota_out"`
-	Grants     []*model.TenantQuotaGrant `json:"grants"`
-	OutGrants  []*model.TenantQuotaGrant `json:"out_grants"`
+	TargetType       string                             `json:"target_type"`
+	TargetId         int                                `json:"target_id"`
+	MaxBudget        int64                              `json:"max_budget"`
+	Unlimited        bool                               `json:"unlimited"`
+	TotalQuota       int64                              `json:"total_quota"`
+	Quota            int64                              `json:"quota"`
+	QuotaOut         int64                              `json:"quota_out"`
+	Grants           []*model.TenantQuotaGrant          `json:"grants"`
+	AllocatedTargets []model.TenantQuotaAllocatedTarget `json:"allocated_targets"`
 }
 
 func TestTenantQuotaManagement(t *testing.T) {
 	db := setupTenantTestDB(t)
 	admin := seedTenantUser(t, db, "tenant-quota-admin", common.RoleAdminUser)
+	root := seedTenantUser(t, db, "tenant-quota-root", common.RoleRootUser)
 	orgAdmin := seedTenantUser(t, db, "tenant-quota-org-owner", common.RoleCommonUser)
 	orgMember := seedTenantUser(t, db, "tenant-quota-org-member", common.RoleCommonUser)
 	teamAdmin := seedTenantUser(t, db, "tenant-quota-team-lead", common.RoleCommonUser)
@@ -2998,6 +3518,12 @@ func TestTenantQuotaManagement(t *testing.T) {
 		UpdatedAt:    now,
 	}
 	require.NoError(t, db.Create(&otherOrg).Error)
+	// max_budget defaults to -1 on insert; keep both organizations budget-limited
+	// so existing over-allocation assertions keep exercising finite pools.
+	require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", org.Id).Update("max_budget", int64(0)).Error)
+	require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", otherOrg.Id).Update("max_budget", int64(0)).Error)
+	org.MaxBudget = 0
+	otherOrg.MaxBudget = 0
 
 	orgAdminMember := model.OrganizationMember{OrganizationId: org.Id, UserId: orgAdmin.Id, Role: model.OrganizationRoleAdmin, MaxBudget: -1, CreatedAt: now}
 	require.NoError(t, db.Create(&orgAdminMember).Error)
@@ -3209,10 +3735,10 @@ func TestTenantQuotaManagement(t *testing.T) {
 				map[string]any{"target_type": targetType, "target_id": targetID, "amount": amount, "remark": "alloc"},
 				AllocateOrganizationQuota, orgParam)
 		}
-		reclaimOrg := func(userID int, grantID int, amount int64) *httptest.ResponseRecorder {
+		reclaimOrg := func(userID int, targetType string, targetID int, amount int64) *httptest.ResponseRecorder {
 			t.Helper()
 			return postQuota(userID, fmt.Sprintf("/api/organization/%d/quota/reclaim", org.Id),
-				map[string]any{"grant_id": grantID, "amount": amount, "remark": "reclaim"},
+				map[string]any{"target_type": targetType, "target_id": targetID, "amount": amount, "remark": "reclaim"},
 				ReclaimOrganizationQuota, orgParam)
 		}
 		allocateTeam := func(userID int, targetType string, targetID int, amount int64) *httptest.ResponseRecorder {
@@ -3221,10 +3747,10 @@ func TestTenantQuotaManagement(t *testing.T) {
 				map[string]any{"target_type": targetType, "target_id": targetID, "amount": amount, "remark": "alloc"},
 				AllocateTeamQuota, teamParam)
 		}
-		reclaimTeam := func(userID int, grantID int, amount int64) *httptest.ResponseRecorder {
+		reclaimTeam := func(userID int, targetType string, targetID int, amount int64) *httptest.ResponseRecorder {
 			t.Helper()
 			return postQuota(userID, fmt.Sprintf("/api/team/%d/quota/reclaim", team.Id),
-				map[string]any{"grant_id": grantID, "amount": amount, "remark": "reclaim"},
+				map[string]any{"target_type": targetType, "target_id": targetID, "amount": amount, "remark": "reclaim"},
 				ReclaimTeamQuota, teamParam)
 		}
 		allocateProject := func(userID int, targetType string, targetID int, amount int64) *httptest.ResponseRecorder {
@@ -3233,10 +3759,10 @@ func TestTenantQuotaManagement(t *testing.T) {
 				map[string]any{"target_type": targetType, "target_id": targetID, "amount": amount, "remark": "alloc"},
 				AllocateProjectQuota, projectParam)
 		}
-		reclaimProject := func(userID int, grantID int, amount int64) *httptest.ResponseRecorder {
+		reclaimProject := func(userID int, targetType string, targetID int, amount int64) *httptest.ResponseRecorder {
 			t.Helper()
 			return postQuota(userID, fmt.Sprintf("/api/project/%d/quota/reclaim", project.Id),
-				map[string]any{"grant_id": grantID, "amount": amount, "remark": "reclaim"},
+				map[string]any{"target_type": targetType, "target_id": targetID, "amount": amount, "remark": "reclaim"},
 				ReclaimProjectQuota, projectParam)
 		}
 
@@ -3299,53 +3825,82 @@ func TestTenantQuotaManagement(t *testing.T) {
 		assert.Equal(t, int64(50), projectToMember.QuotaOut)
 		projectToMemberGrantID := projectToMember.Grant.Id
 
-		// Reclaim rules: only allocations issued by the calling pool, and never more
-		// than the allocation's remaining unconsumed quota.
-		requireTenantAPIFailure(t, reclaimOrg(orgAdmin.Id, orgTopupGrantID, 10), http.StatusBadRequest, "Only allocated quota can be reclaimed")
-		requireTenantAPIFailure(t, reclaimTeam(teamAdmin.Id, orgToTeamGrantID, 10), http.StatusBadRequest, "Only allocated quota can be reclaimed")
-		requireTenantAPIFailure(t, reclaimProject(teamUser.Id, projectToMemberGrantID, 10), http.StatusForbidden, "Permission denied")
-		requireTenantAPIFailure(t, reclaimProject(teamAdmin.Id, projectToMemberGrantID, 51), http.StatusBadRequest, "Reclaim amount exceeds the remaining allocated quota")
+		// Reclaim is a standalone operation targeting a direct child pool; it is
+		// bounded by the quota still available on that child.
+		requireTenantAPIFailure(t, reclaimOrg(orgAdmin.Id, model.TenantQuotaTargetProject, project.Id, 10), http.StatusBadRequest, "Invalid quota target type")
+		requireTenantAPIFailure(t, reclaimTeam(teamAdmin.Id, model.TenantQuotaTargetOrganizationMember, orgMemberRecord.Id, 10), http.StatusBadRequest, "Invalid quota target type")
+		requireTenantAPIFailure(t, reclaimOrg(orgAdmin.Id, model.TenantQuotaTargetTeam, 0, 10), http.StatusBadRequest, "Invalid parameters")
+		requireTenantAPIFailure(t, reclaimOrg(orgAdmin.Id, model.TenantQuotaTargetTeam, otherTeam.Id, 10), http.StatusBadRequest, "Quota can only be allocated within the current scope")
+		requireTenantAPIFailure(t, reclaimProject(teamUser.Id, model.TenantQuotaTargetProjectMember, projectMember.Id, 10), http.StatusForbidden, "Permission denied")
+		requireTenantAPIFailure(t, reclaimProject(teamAdmin.Id, model.TenantQuotaTargetProjectMember, projectMember.Id, 51), http.StatusBadRequest, "Reclaim amount exceeds the remaining allocated quota")
 
 		reserved, err := model.TryReserveTenantQuota(model.TenantQuotaTargetProjectMember, projectMember.Id, 20)
 		require.NoError(t, err)
 		require.True(t, reserved)
-		requireTenantAPIFailure(t, reclaimProject(teamAdmin.Id, projectToMemberGrantID, 31), http.StatusBadRequest, "Reclaim amount exceeds the remaining allocated quota")
+		requireTenantAPIFailure(t, reclaimProject(teamAdmin.Id, model.TenantQuotaTargetProjectMember, projectMember.Id, 31), http.StatusBadRequest, "Reclaim amount exceeds the remaining allocated quota")
 
 		var reclaimProjectPayload tenantQuotaBalancePayload
-		requireTenantAPISuccess(t, reclaimProject(teamAdmin.Id, projectToMemberGrantID, 30), &reclaimProjectPayload)
+		requireTenantAPISuccess(t, reclaimProject(teamAdmin.Id, model.TenantQuotaTargetProjectMember, projectMember.Id, 30), &reclaimProjectPayload)
 		assert.Equal(t, int64(130), reclaimProjectPayload.Quota)
 		assert.Equal(t, int64(20), reclaimProjectPayload.QuotaOut)
-		assert.Equal(t, int64(30), reclaimProjectPayload.Grant.Reclaimed)
-		assert.Equal(t, int64(0), reclaimProjectPayload.Grant.Remaining)
+		assert.Equal(t, model.TenantQuotaGrantKindReclaim, reclaimProjectPayload.Grant.Kind)
+		assert.Equal(t, model.TenantQuotaTargetProject, reclaimProjectPayload.Grant.SourceType)
+		assert.Equal(t, project.Id, reclaimProjectPayload.Grant.SourceId)
+		assert.Equal(t, model.TenantQuotaTargetProjectMember, reclaimProjectPayload.Grant.TargetType)
+		assert.Equal(t, projectMember.Id, reclaimProjectPayload.Grant.TargetId)
+		assert.Equal(t, int64(30), reclaimProjectPayload.Grant.Amount)
+		assert.NotEqual(t, projectToMemberGrantID, reclaimProjectPayload.Grant.Id)
+		reclaimProjectGrantID := reclaimProjectPayload.Grant.Id
 
 		var reclaimOrgPayload tenantQuotaBalancePayload
-		requireTenantAPISuccess(t, reclaimOrg(orgAdmin.Id, orgToMemberGrantID, 40), &reclaimOrgPayload)
+		requireTenantAPISuccess(t, reclaimOrg(orgAdmin.Id, model.TenantQuotaTargetOrganizationMember, orgMemberRecord.Id, 40), &reclaimOrgPayload)
 		assert.Equal(t, int64(540), reclaimOrgPayload.Quota)
 		assert.Equal(t, int64(460), reclaimOrgPayload.QuotaOut)
-		assert.Equal(t, int64(40), reclaimOrgPayload.Grant.Reclaimed)
-		assert.Equal(t, int64(60), reclaimOrgPayload.Grant.Remaining)
+		assert.Equal(t, model.TenantQuotaGrantKindReclaim, reclaimOrgPayload.Grant.Kind)
+		assert.Equal(t, model.TenantQuotaTargetOrganization, reclaimOrgPayload.Grant.SourceType)
+		assert.Equal(t, org.Id, reclaimOrgPayload.Grant.SourceId)
+		assert.Equal(t, model.TenantQuotaTargetOrganizationMember, reclaimOrgPayload.Grant.TargetType)
+		assert.Equal(t, orgMemberRecord.Id, reclaimOrgPayload.Grant.TargetId)
+		assert.Equal(t, int64(40), reclaimOrgPayload.Grant.Amount)
 
 		_, rec := callTenantHandler(t, http.MethodGet, "/api/organization/1/quota/grants", nil, orgAdmin.Id, GetOrganizationQuotaGrants, orgParam)
 		var summary tenantQuotaSummaryPayload
 		requireTenantAPISuccess(t, rec, &summary)
 		assert.Equal(t, model.TenantQuotaTargetOrganization, summary.TargetType)
 		assert.Equal(t, org.Id, summary.TargetId)
+		assert.Equal(t, int64(0), summary.MaxBudget)
+		assert.False(t, summary.Unlimited)
+		assert.Equal(t, int64(1000), summary.TotalQuota)
 		assert.Equal(t, int64(540), summary.Quota)
 		assert.Equal(t, int64(460), summary.QuotaOut)
 		require.Len(t, summary.Grants, 1)
 		assert.Equal(t, orgTopupGrantID, summary.Grants[0].Id)
-		assert.Equal(t, int64(540), summary.Grants[0].Remaining)
-		require.Len(t, summary.OutGrants, 2)
-		outByID := make(map[int]*model.TenantQuotaGrant, len(summary.OutGrants))
-		for _, grant := range summary.OutGrants {
-			outByID[grant.Id] = grant
+		assert.Equal(t, model.TenantQuotaGrantKindTopup, summary.Grants[0].Kind)
+		require.Len(t, summary.AllocatedTargets, 2)
+		targetsByKey := make(map[string]model.TenantQuotaAllocatedTarget, len(summary.AllocatedTargets))
+		for _, target := range summary.AllocatedTargets {
+			targetsByKey[fmt.Sprintf("%s:%d", target.TargetType, target.TargetId)] = target
 		}
-		require.Contains(t, outByID, orgToTeamGrantID)
-		assert.Equal(t, int64(0), outByID[orgToTeamGrantID].Reclaimed)
-		assert.Equal(t, int64(180), outByID[orgToTeamGrantID].Remaining)
-		require.Contains(t, outByID, orgToMemberGrantID)
-		assert.Equal(t, int64(40), outByID[orgToMemberGrantID].Reclaimed)
-		assert.Equal(t, int64(60), outByID[orgToMemberGrantID].Remaining)
+		teamTarget, ok := targetsByKey[fmt.Sprintf("%s:%d", model.TenantQuotaTargetTeam, team.Id)]
+		require.True(t, ok)
+		assert.Equal(t, int64(400), teamTarget.Allocated)
+		assert.Equal(t, int64(0), teamTarget.Reclaimed)
+		assert.Equal(t, int64(400), teamTarget.Net)
+		require.Len(t, teamTarget.Grants, 1)
+		assert.Equal(t, orgToTeamGrantID, teamTarget.Grants[0].Id)
+		assert.Equal(t, model.TenantQuotaGrantKindAllocation, teamTarget.Grants[0].Kind)
+		memberTarget, ok := targetsByKey[fmt.Sprintf("%s:%d", model.TenantQuotaTargetOrganizationMember, orgMemberRecord.Id)]
+		require.True(t, ok)
+		assert.Equal(t, int64(100), memberTarget.Allocated)
+		assert.Equal(t, int64(40), memberTarget.Reclaimed)
+		assert.Equal(t, int64(60), memberTarget.Net)
+		require.Len(t, memberTarget.Grants, 2)
+		assert.Equal(t, reclaimOrgPayload.Grant.Id, memberTarget.Grants[0].Id)
+		assert.Equal(t, model.TenantQuotaGrantKindReclaim, memberTarget.Grants[0].Kind)
+		assert.Equal(t, int64(40), memberTarget.Grants[0].Amount)
+		assert.Equal(t, orgToMemberGrantID, memberTarget.Grants[1].Id)
+		assert.Equal(t, model.TenantQuotaGrantKindAllocation, memberTarget.Grants[1].Kind)
+		assert.Equal(t, int64(100), memberTarget.Grants[1].Amount)
 
 		_, rec = callTenantHandler(t, http.MethodGet, "/api/organization/1/quota/grants", nil, orgMember.Id, GetOrganizationQuotaGrants, orgParam)
 		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
@@ -3353,13 +3908,28 @@ func TestTenantQuotaManagement(t *testing.T) {
 		_, rec = callTenantHandler(t, http.MethodGet, "/api/project/1/quota/grants", nil, teamAdmin.Id, GetProjectQuotaGrants, projectParam)
 		var projectSummary tenantQuotaSummaryPayload
 		requireTenantAPISuccess(t, rec, &projectSummary)
+		assert.Equal(t, int64(-1), projectSummary.MaxBudget)
+		assert.False(t, projectSummary.Unlimited)
+		assert.Equal(t, int64(150), projectSummary.TotalQuota)
 		assert.Equal(t, int64(130), projectSummary.Quota)
 		assert.Equal(t, int64(20), projectSummary.QuotaOut)
 		require.Len(t, projectSummary.Grants, 1)
-		assert.Equal(t, int64(130), projectSummary.Grants[0].Remaining)
-		require.Len(t, projectSummary.OutGrants, 1)
-		assert.Equal(t, int64(30), projectSummary.OutGrants[0].Reclaimed)
-		assert.Equal(t, int64(0), projectSummary.OutGrants[0].Remaining)
+		assert.Equal(t, model.TenantQuotaGrantKindAllocation, projectSummary.Grants[0].Kind)
+		assert.Equal(t, int64(150), projectSummary.Grants[0].Amount)
+		require.Len(t, projectSummary.AllocatedTargets, 1)
+		projectTarget := projectSummary.AllocatedTargets[0]
+		assert.Equal(t, model.TenantQuotaTargetProjectMember, projectTarget.TargetType)
+		assert.Equal(t, projectMember.Id, projectTarget.TargetId)
+		assert.Equal(t, int64(50), projectTarget.Allocated)
+		assert.Equal(t, int64(30), projectTarget.Reclaimed)
+		assert.Equal(t, int64(20), projectTarget.Net)
+		require.Len(t, projectTarget.Grants, 2)
+		assert.Equal(t, reclaimProjectGrantID, projectTarget.Grants[0].Id)
+		assert.Equal(t, model.TenantQuotaGrantKindReclaim, projectTarget.Grants[0].Kind)
+		assert.Equal(t, int64(30), projectTarget.Grants[0].Amount)
+		assert.Equal(t, projectToMemberGrantID, projectTarget.Grants[1].Id)
+		assert.Equal(t, model.TenantQuotaGrantKindAllocation, projectTarget.Grants[1].Kind)
+		assert.Equal(t, int64(50), projectTarget.Grants[1].Amount)
 
 		// Removing an organization member returns their remaining allocation to the organization.
 		_, rec = callTenantHandler(t, http.MethodDelete, "/api/organization/1/members/1", nil, orgAdmin.Id, DeleteOrganizationMember,
@@ -3372,14 +3942,26 @@ func TestTenantQuotaManagement(t *testing.T) {
 		requireTenantAPISuccess(t, rec, &summary)
 		assert.Equal(t, int64(600), summary.Quota)
 		assert.Equal(t, int64(400), summary.QuotaOut)
-		require.Len(t, summary.OutGrants, 2)
-		outByID = make(map[int]*model.TenantQuotaGrant, len(summary.OutGrants))
-		for _, grant := range summary.OutGrants {
-			outByID[grant.Id] = grant
+		require.Len(t, summary.AllocatedTargets, 2)
+		var removedMemberTarget model.TenantQuotaAllocatedTarget
+		foundRemovedMember := false
+		for _, target := range summary.AllocatedTargets {
+			if target.TargetType == model.TenantQuotaTargetOrganizationMember && target.TargetId == orgMemberRecord.Id {
+				removedMemberTarget = target
+				foundRemovedMember = true
+			}
 		}
-		require.Contains(t, outByID, orgToMemberGrantID)
-		assert.Equal(t, int64(100), outByID[orgToMemberGrantID].Reclaimed)
-		assert.Equal(t, int64(0), outByID[orgToMemberGrantID].Remaining)
+		require.True(t, foundRemovedMember)
+		assert.Equal(t, int64(100), removedMemberTarget.Allocated)
+		assert.Equal(t, int64(100), removedMemberTarget.Reclaimed)
+		assert.Equal(t, int64(0), removedMemberTarget.Net)
+		require.Len(t, removedMemberTarget.Grants, 3)
+		assert.Equal(t, model.TenantQuotaGrantKindReclaim, removedMemberTarget.Grants[0].Kind)
+		assert.Equal(t, int64(60), removedMemberTarget.Grants[0].Amount)
+		assert.Equal(t, reclaimOrgPayload.Grant.Id, removedMemberTarget.Grants[1].Id)
+		assert.Equal(t, orgToMemberGrantID, removedMemberTarget.Grants[2].Id)
+		assert.Equal(t, model.TenantQuotaGrantKindAllocation, removedMemberTarget.Grants[2].Kind)
+		assert.Equal(t, int64(100), removedMemberTarget.Grants[2].Amount)
 
 		type quotaAuditParams struct {
 			SourceType string `json:"source_type"`
@@ -3442,7 +4024,7 @@ func TestTenantQuotaManagement(t *testing.T) {
 		assert.Equal(t, model.TenantQuotaTargetProjectMember, reclaimParams.TargetType)
 		assert.Equal(t, projectMember.Id, reclaimParams.TargetId)
 		assert.Equal(t, int64(30), reclaimParams.Amount)
-		assert.Equal(t, projectToMemberGrantID, reclaimParams.GrantId)
+		assert.Equal(t, reclaimProjectGrantID, reclaimParams.GrantId)
 		assert.Equal(t, "reclaim", reclaimParams.Remark)
 
 		var usersAfter []model.User
@@ -3451,6 +4033,115 @@ func TestTenantQuotaManagement(t *testing.T) {
 		for _, user := range usersAfter {
 			assert.Equal(t, walletBefore[user.Id], user.Quota, "wallet quota of user %d", user.Id)
 		}
+
+		t.Run("UnlimitedOrganizationBudget", func(t *testing.T) {
+			_, rec := callTenantHandler(t, http.MethodPut, "/api/organization/1",
+				map[string]any{"max_budget": -1}, root.Id, UpdateOrganization, orgParam)
+			var updated model.Organization
+			requireTenantAPISuccess(t, rec, &updated)
+			assert.Equal(t, int64(-1), updated.MaxBudget)
+			assert.Equal(t, int64(600), updated.Quota)
+
+			var before tenantQuotaSummaryPayload
+			_, rec = callTenantHandler(t, http.MethodGet, "/api/organization/1/quota/grants", nil, orgAdmin.Id, GetOrganizationQuotaGrants, orgParam)
+			requireTenantAPISuccess(t, rec, &before)
+			assert.Equal(t, int64(-1), before.MaxBudget)
+			assert.True(t, before.Unlimited)
+			assert.Equal(t, int64(1000), before.TotalQuota)
+			assert.Equal(t, int64(600), before.Quota)
+			require.Len(t, before.Grants, 1)
+			assert.Equal(t, model.TenantQuotaGrantKindTopup, before.Grants[0].Kind)
+
+			// An unlimited organization allocates quota without any top-up.
+			var allocation tenantQuotaBalancePayload
+			requireTenantAPISuccess(t, allocateOrg(orgAdmin.Id, model.TenantQuotaTargetTeam, team.Id, 5000), &allocation)
+			assert.Equal(t, int64(-4400), allocation.Quota)
+			assert.Equal(t, int64(5400), allocation.QuotaOut)
+			assert.Equal(t, model.TenantQuotaGrantKindAllocation, allocation.Grant.Kind)
+			assert.Equal(t, model.TenantQuotaTargetOrganization, allocation.Grant.SourceType)
+			assert.Equal(t, org.Id, allocation.Grant.SourceId)
+
+			// Switching back to a finite budget records a system allocation grant next to the top-up.
+			_, rec = callTenantHandler(t, http.MethodPut, "/api/organization/1",
+				map[string]any{"max_budget": 1000}, root.Id, UpdateOrganization, orgParam)
+			var limited model.Organization
+			requireTenantAPISuccess(t, rec, &limited)
+			assert.Equal(t, int64(1000), limited.MaxBudget)
+			assert.Equal(t, int64(-3400), limited.Quota)
+
+			var after tenantQuotaSummaryPayload
+			_, rec = callTenantHandler(t, http.MethodGet, "/api/organization/1/quota/grants", nil, orgAdmin.Id, GetOrganizationQuotaGrants, orgParam)
+			requireTenantAPISuccess(t, rec, &after)
+			assert.Equal(t, int64(1000), after.MaxBudget)
+			assert.False(t, after.Unlimited)
+			assert.Equal(t, int64(2000), after.TotalQuota)
+			assert.Equal(t, int64(-3400), after.Quota)
+			require.Len(t, after.Grants, 2)
+			kinds := make(map[string]bool, len(after.Grants))
+			for _, grant := range after.Grants {
+				kinds[grant.Kind] = true
+				assert.Equal(t, model.TenantQuotaSourceSystem, grant.SourceType)
+			}
+			assert.True(t, kinds[model.TenantQuotaGrantKindTopup])
+			assert.True(t, kinds[model.TenantQuotaGrantKindAllocation])
+		})
+	})
+
+	t.Run("OrganizationBudgetBackfill", func(t *testing.T) {
+		// Organizations saved before budget allocation sync keep a finite
+		// max_budget without a system allocation grant; quota reads and
+		// allocations reconcile it idempotently.
+		require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", otherOrg.Id).Update("max_budget", int64(700)).Error)
+		otherOrgParam := gin.Param{Key: "id", Value: strconv.Itoa(otherOrg.Id)}
+		grantsPath := fmt.Sprintf("/api/organization/%d/quota/grants", otherOrg.Id)
+
+		_, rec := callTenantHandler(t, http.MethodGet, grantsPath, nil, admin.Id, GetOrganizationQuotaGrants, otherOrgParam)
+		var legacy tenantQuotaSummaryPayload
+		requireTenantAPISuccess(t, rec, &legacy)
+		assert.Equal(t, int64(700), legacy.MaxBudget)
+		assert.False(t, legacy.Unlimited)
+		assert.Equal(t, int64(700), legacy.Quota)
+		assert.Equal(t, int64(700), legacy.TotalQuota)
+		require.Len(t, legacy.Grants, 1)
+		assert.Equal(t, model.TenantQuotaGrantKindAllocation, legacy.Grants[0].Kind)
+		assert.Equal(t, model.TenantQuotaSourceSystem, legacy.Grants[0].SourceType)
+		assert.Equal(t, int64(700), legacy.Grants[0].Amount)
+
+		// A top-up adds to the system allocation: total quota is allocation + top-up.
+		_, rec = callTenantHandler(t, http.MethodPost, fmt.Sprintf("/api/organization/%d/quota/topup", otherOrg.Id),
+			map[string]any{"amount": 300, "remark": "legacy"}, admin.Id, TopupOrganizationQuota, otherOrgParam)
+		requireTenantAPISuccess(t, rec, nil)
+
+		_, rec = callTenantHandler(t, http.MethodGet, grantsPath, nil, admin.Id, GetOrganizationQuotaGrants, otherOrgParam)
+		var withTopup tenantQuotaSummaryPayload
+		requireTenantAPISuccess(t, rec, &withTopup)
+		assert.Equal(t, int64(1000), withTopup.Quota)
+		assert.Equal(t, int64(0), withTopup.QuotaOut)
+		assert.Equal(t, int64(1000), withTopup.TotalQuota)
+		require.Len(t, withTopup.Grants, 2)
+
+		// Repeated reads stay idempotent and keep both grant kinds.
+		_, rec = callTenantHandler(t, http.MethodGet, grantsPath, nil, admin.Id, GetOrganizationQuotaGrants, otherOrgParam)
+		requireTenantAPISuccess(t, rec, &withTopup)
+		assert.Equal(t, int64(1000), withTopup.Quota)
+		assert.Equal(t, int64(1000), withTopup.TotalQuota)
+		require.Len(t, withTopup.Grants, 2)
+		kinds := make(map[string]bool, len(withTopup.Grants))
+		for _, grant := range withTopup.Grants {
+			kinds[grant.Kind] = true
+			assert.Equal(t, model.TenantQuotaSourceSystem, grant.SourceType)
+		}
+		assert.True(t, kinds[model.TenantQuotaGrantKindTopup])
+		assert.True(t, kinds[model.TenantQuotaGrantKindAllocation])
+
+		// Allocating from a reconciled legacy organization spends the combined pool.
+		_, rec = callTenantHandler(t, http.MethodPost, fmt.Sprintf("/api/organization/%d/quota/allocate", otherOrg.Id),
+			map[string]any{"target_type": model.TenantQuotaTargetTeam, "target_id": otherTeam.Id, "amount": 600, "remark": "legacy alloc"},
+			admin.Id, AllocateOrganizationQuota, otherOrgParam)
+		var allocation tenantQuotaBalancePayload
+		requireTenantAPISuccess(t, rec, &allocation)
+		assert.Equal(t, int64(400), allocation.Quota)
+		assert.Equal(t, int64(600), allocation.QuotaOut)
 	})
 }
 
@@ -3656,51 +4347,66 @@ func TestTenantRuntimeGuards(t *testing.T) {
 			Update("status", model.TenantStatusEnabled).Error)
 	})
 
-	t.Run("BudgetExceededDeniesRequests", func(t *testing.T) {
+	t.Run("SpentBudgetDoesNotBlockTenantContext", func(t *testing.T) {
+		// Spend limits no longer reject requests here; quota charging resolves
+		// affordability from the tenant quota pools instead.
 		require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", org.Id).
 			Updates(map[string]any{"max_budget": 100, "spend": 100}).Error)
-		requireTenantAccessError(memberToken, http.StatusForbidden, i18n.MsgAuthOrganizationBudgetExceeded)
+		tenant, err := service.LoadTenantContextForRequest(memberToken)
+		require.Nil(t, err)
+		require.NotNil(t, tenant)
+		assert.Equal(t, int64(100), tenant.Organization.Spend)
+		assert.Equal(t, int64(100), tenant.Organization.MaxBudget)
 		require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", org.Id).
 			Updates(map[string]any{"max_budget": 1000, "spend": 0}).Error)
 
 		require.NoError(t, db.Model(&model.Team{}).Where("id = ?", team.Id).
 			Updates(map[string]any{"max_budget": 100, "spend": 100}).Error)
-		requireTenantAccessError(memberToken, http.StatusForbidden, i18n.MsgAuthTeamBudgetExceeded)
+		tenant, err = service.LoadTenantContextForRequest(memberToken)
+		require.Nil(t, err)
+		require.NotNil(t, tenant)
+		assert.Equal(t, int64(100), tenant.Team.Spend)
 		require.NoError(t, db.Model(&model.Team{}).Where("id = ?", team.Id).
 			Updates(map[string]any{"max_budget": 500, "spend": 0}).Error)
 
 		require.NoError(t, db.Model(&model.Project{}).Where("id = ?", project.Id).
 			Updates(map[string]any{"max_budget": 50, "spend": 50}).Error)
-		requireTenantAccessError(memberToken, http.StatusForbidden, i18n.MsgAuthProjectBudgetExceeded)
+		tenant, err = service.LoadTenantContextForRequest(memberToken)
+		require.Nil(t, err)
+		require.NotNil(t, tenant)
+		assert.Equal(t, int64(50), tenant.Project.Spend)
 		require.NoError(t, db.Model(&model.Project{}).Where("id = ?", project.Id).
 			Updates(map[string]any{"max_budget": 300, "spend": 0}).Error)
 	})
 
-	t.Run("MemberBudgetFallbackAndOverrides", func(t *testing.T) {
+	t.Run("SpentMemberBudgetDoesNotBlockTenantContext", func(t *testing.T) {
 		require.NoError(t, db.Model(&model.TeamMember{}).
 			Where("team_id = ? AND user_id = ?", team.Id, memberUser.Id).
 			Updates(map[string]any{"spend": 100, "max_budget_in_team": -1}).Error)
-		requireTenantAccessError(memberToken, http.StatusForbidden, i18n.MsgAuthTeamMemberBudgetExceeded)
-
-		tenant, err := service.LoadTenantContextForRequest(serviceToken)
+		tenant, err := service.LoadTenantContextForRequest(memberToken)
 		require.Nil(t, err)
 		require.NotNil(t, tenant)
+		require.NotNil(t, tenant.Member)
+		assert.Equal(t, int64(100), tenant.Member.Spend)
+		assert.Equal(t, int64(-1), tenant.Member.MaxBudgetInTeam)
+
+		tenant, err = service.LoadTenantContextForRequest(serviceToken)
+		require.Nil(t, err)
+		require.NotNil(t, tenant)
+		assert.Nil(t, tenant.Member)
 
 		require.NoError(t, db.Model(&model.TeamMember{}).
 			Where("team_id = ? AND user_id = ?", team.Id, memberUser.Id).
 			Updates(map[string]any{"spend": 60, "max_budget_in_team": 50}).Error)
-		requireTenantAccessError(memberToken, http.StatusForbidden, i18n.MsgAuthTeamMemberBudgetExceeded)
+		tenant, err = service.LoadTenantContextForRequest(memberToken)
+		require.Nil(t, err)
+		require.NotNil(t, tenant)
+		require.NotNil(t, tenant.Member)
+		assert.Equal(t, int64(50), tenant.Member.MaxBudgetInTeam)
 
 		require.NoError(t, db.Model(&model.TeamMember{}).
 			Where("team_id = ? AND user_id = ?", team.Id, memberUser.Id).
 			Updates(map[string]any{"spend": 60, "max_budget_in_team": 200}).Error)
-		tenant, err = service.LoadTenantContextForRequest(memberToken)
-		require.Nil(t, err)
-		require.NotNil(t, tenant)
-
-		require.NoError(t, db.Model(&model.TeamMember{}).
-			Where("team_id = ? AND user_id = ?", team.Id, memberUser.Id).
-			Updates(map[string]any{"spend": 60, "max_budget_in_team": -1}).Error)
 		tenant, err = service.LoadTenantContextForRequest(memberToken)
 		require.Nil(t, err)
 		require.NotNil(t, tenant)
@@ -4827,6 +5533,27 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		})
 		assert.Equal(t, model.ResourceScopeProject, projectModel.OwnerScope)
 		assert.Equal(t, project.Id, projectModel.OwnerId)
+		// 系统管理员只能创建公共与组织归属模型，团队和项目归属属于组织内部资源。
+		adminOrgModel := createModel(admin.Id, map[string]any{
+			"model_name": "scope-model-admin-org", "status": 1,
+			"owner_scope": model.ResourceScopeOrganization, "owner_id": org.Id,
+		})
+		assert.Equal(t, model.ResourceScopeOrganization, adminOrgModel.OwnerScope)
+		assert.Equal(t, org.Id, adminOrgModel.OwnerId)
+		for _, tc := range []struct {
+			name    string
+			scope   string
+			ownerID int
+		}{
+			{name: "team", scope: model.ResourceScopeTeam, ownerID: team.Id},
+			{name: "project", scope: model.ResourceScopeProject, ownerID: project.Id},
+		} {
+			_, rec := callTenantHandler(t, http.MethodPost, "/api/models/", map[string]any{
+				"model_name": "scope-model-admin-" + tc.name, "status": 1,
+				"owner_scope": tc.scope, "owner_id": tc.ownerID,
+			}, admin.Id, CreateModelMeta)
+			requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		}
 
 		_, rec := callTenantHandler(t, http.MethodPost, "/api/models/", map[string]any{"model_name": "scope-model-denied", "status": 1}, orgAdmin.Id, CreateModelMeta)
 		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
@@ -4851,6 +5578,12 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		_, rec = callTenantHandler(t, http.MethodPut, "/api/models/", map[string]any{
 			"id": publicModel.Id, "model_name": "scope-model-public", "description": "hack", "status": 1,
 		}, orgAdmin.Id, UpdateModelMeta)
+		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		_, rec = callTenantHandler(t, http.MethodPut, "/api/models/", map[string]any{
+			"id": teamModel.Id, "model_name": "scope-model-team", "description": "admin hack", "status": 1,
+		}, admin.Id, UpdateModelMeta)
+		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/models/batch", map[string]any{"model_ids": []int{teamModel.Id}}, admin.Id, BatchDeleteModelMeta)
 		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
 
 		_, rec = callTenantHandler(t, http.MethodPut, "/api/models/", map[string]any{
@@ -4893,11 +5626,13 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 			}
 			return ids
 		}
-		allModels := []int{publicModel.Id, orgModel.Id, teamModel.Id, moveModel.Id, projectModel.Id}
+		allModels := []int{publicModel.Id, orgModel.Id, teamModel.Id, moveModel.Id, projectModel.Id, adminOrgModel.Id}
+		// 组织白名单为 gpt-4o/gpt-4o-mini，未包含 scope-model-public，租户视角只显示自有记录。
 		assert.ElementsMatch(t, allModels, listModelIDs(admin.Id))
-		assert.ElementsMatch(t, allModels, listModelIDs(orgAdmin.Id))
-		assert.ElementsMatch(t, []int{publicModel.Id, teamModel.Id, moveModel.Id, projectModel.Id}, listModelIDs(teamOwner.Id))
-		assert.ElementsMatch(t, []int{publicModel.Id, moveModel.Id, projectModel.Id}, listModelIDs(projectOwner.Id))
+		assert.ElementsMatch(t, []int{orgModel.Id, teamModel.Id, moveModel.Id, projectModel.Id, adminOrgModel.Id}, listModelIDs(orgAdmin.Id))
+		assert.ElementsMatch(t, []int{teamModel.Id, moveModel.Id, projectModel.Id}, listModelIDs(teamOwner.Id))
+		assert.ElementsMatch(t, []int{moveModel.Id, projectModel.Id}, listModelIDs(projectOwner.Id))
+		// 无管理范围时不限制，仍显示全部公共模型。
 		assert.ElementsMatch(t, []int{publicModel.Id}, listModelIDs(outsider.Id))
 	})
 
@@ -4931,6 +5666,13 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		assert.Equal(t, project.Id, projectPlan.OwnerId)
 
 		_, rec := callTenantHandler(t, http.MethodPost, "/api/subscription/admin/plans", map[string]any{
+			"plan": map[string]any{
+				"title": "Admin Denied", "price_amount": 10, "enabled": true,
+				"owner_scope": model.ResourceScopeTeam, "owner_id": team.Id,
+			},
+		}, admin.Id, AdminCreateSubscriptionPlan)
+		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/subscription/admin/plans", map[string]any{
 			"plan": map[string]any{"title": "Denied", "price_amount": 10, "enabled": true},
 		}, teamOwner.Id, AdminCreateSubscriptionPlan)
 		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
@@ -5025,6 +5767,11 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		assert.Equal(t, project.Id, projectRedemption.OwnerId)
 
 		_, rec := callTenantHandler(t, http.MethodPost, "/api/redemption/", map[string]any{
+			"name": "Admin Denied", "count": 1, "quota": 100,
+			"owner_scope": model.ResourceScopeTeam, "owner_id": team.Id,
+		}, admin.Id, AddRedemption)
+		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/redemption/", map[string]any{
 			"name": "Denied", "count": 1, "quota": 100,
 			"owner_scope": model.ResourceScopeTeam, "owner_id": team.Id,
 		}, teamUser.Id, AddRedemption)
@@ -5055,6 +5802,9 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		assert.ElementsMatch(t, []int{publicRedemption.Id, projectRedemption.Id}, listRedemptionIDs(projectOwner.Id))
 		assert.ElementsMatch(t, []int{publicRedemption.Id}, listRedemptionIDs(outsider.Id))
 
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/redemption/batch", map[string]any{"ids": []int{teamRedemption.Id}}, admin.Id, DeleteRedemptionBatch)
+		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+
 		projectRedemptionParam := gin.Param{Key: "id", Value: strconv.Itoa(projectRedemption.Id)}
 		orgRedemptionParam := gin.Param{Key: "id", Value: strconv.Itoa(orgRedemption.Id)}
 		_, rec = callTenantHandler(t, http.MethodGet, "/api/redemption/"+strconv.Itoa(projectRedemption.Id), nil, teamUser.Id, GetRedemption, projectRedemptionParam)
@@ -5067,10 +5817,18 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		assert.Equal(t, publicRedemption.Id, viewedRedemption.Id)
 
 		_, err := model.Redeem(projectKey, outsider.Id)
-		require.ErrorIs(t, err, model.ErrRedeemFailed)
+		require.ErrorIs(t, err, model.ErrRedeemOutOfScope)
+		// 范围外的用户兑换时提示兑换码不可用于当前账户，而不是通用失败。
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/user/topup", map[string]any{"key": projectKey}, outsider.Id, TopUp)
+		requireTenantAPIFailure(t, rec, http.StatusOK, "Redemption code is not available for your account")
+		assert.Contains(t, rec.Body.String(), `"message_key":"Redemption code is not available for your account"`)
 		quota, err := model.Redeem(projectKey, projectMember.Id)
 		require.NoError(t, err)
 		assert.Equal(t, 100, quota)
+		// 已兑换的兑换码再次兑换时提示已兑换，无法再次兑换。
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/user/topup", map[string]any{"key": projectKey}, projectMember.Id, TopUp)
+		requireTenantAPIFailure(t, rec, http.StatusOK, "This redemption code has already been used and cannot be redeemed again")
+		assert.Contains(t, rec.Body.String(), `"message_key":"This redemption code has already been used and cannot be redeemed again"`)
 		var projectMemberUser model.User
 		require.NoError(t, db.First(&projectMemberUser, projectMember.Id).Error)
 		assert.Equal(t, 1100, projectMemberUser.Quota)
@@ -5136,6 +5894,20 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		orgChannelID := createChannel(orgAdmin.Id, "scope-channel-org", model.ResourceScopeOrganization, org.Id)
 		teamChannelID := createChannel(teamOwner.Id, "scope-channel-team", model.ResourceScopeTeam, team.Id)
 		projectChannelID := createChannel(projectOwner.Id, "scope-channel-project", model.ResourceScopeProject, project.Id)
+		for _, tc := range []struct {
+			name    string
+			scope   string
+			ownerID int
+		}{
+			{name: "team", scope: model.ResourceScopeTeam, ownerID: team.Id},
+			{name: "project", scope: model.ResourceScopeProject, ownerID: project.Id},
+		} {
+			_, rec := callTenantHandler(t, http.MethodPost, "/api/channel/", map[string]any{"mode": "single", "channel": map[string]any{
+				"type": constant.ChannelTypeOpenAI, "name": "scope-channel-admin-" + tc.name, "key": "sk-admin-" + tc.name,
+				"models": "gpt-4o", "group": "default", "owner_scope": tc.scope, "owner_id": tc.ownerID,
+			}}, admin.Id, AddChannel)
+			requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		}
 
 		for _, tc := range []struct {
 			name    string
@@ -5221,6 +5993,8 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
 		_, rec = callTenantHandler(t, http.MethodPost, "/api/channel/batch", map[string]any{"ids": []int{teamChannelID}}, projectOwner.Id, DeleteChannelBatch)
 		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		_, rec = callTenantHandler(t, http.MethodPost, "/api/channel/batch", map[string]any{"ids": []int{teamChannelID}}, admin.Id, DeleteChannelBatch)
+		requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
 		_, rec = callTenantHandler(t, http.MethodPost, "/api/channel/batch", map[string]any{"ids": []int{teamChannelID}}, teamOwner.Id, DeleteChannelBatch)
 		var deletedCount int64
 		requireTenantAPISuccess(t, rec, &deletedCount)
@@ -5228,6 +6002,470 @@ func TestTenantResourceScopeManagement(t *testing.T) {
 		var remainingChannels int64
 		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", teamChannelID).Count(&remainingChannels).Error)
 		assert.Zero(t, remainingChannels)
+	})
+
+	t.Run("model pricing scoped and manageable within role scope", func(t *testing.T) {
+		const pricingModel = "scope-pricing-model"
+		userRoles := map[int]int{
+			root.Id:         common.RoleRootUser,
+			admin.Id:        common.RoleAdminUser,
+			orgAdmin.Id:     common.RoleCommonUser,
+			teamOwner.Id:    common.RoleCommonUser,
+			projectOwner.Id: common.RoleCommonUser,
+			outsider.Id:     common.RoleCommonUser,
+		}
+		callPricing := func(method, target string, body any, userID int, handler gin.HandlerFunc, params ...gin.Param) *httptest.ResponseRecorder {
+			t.Helper()
+			ctx, recorder := newAuthenticatedContext(t, method, target, body, userID)
+			ctx.Set("role", userRoles[userID])
+			if len(params) > 0 {
+				ctx.Params = params
+			}
+			handler(ctx)
+			return recorder
+		}
+		pricingTarget := func(scope string, ownerID int) string {
+			return fmt.Sprintf("/api/models/pricing?owner_scope=%s&owner_id=%d&model=%s", scope, ownerID, pricingModel)
+		}
+		loadPricing := func(userID int, scope string, ownerID int) model.ModelPricingSnapshot {
+			t.Helper()
+			recorder := callPricing(http.MethodGet, pricingTarget(scope, ownerID), nil, userID, GetScopedModelPricingConfig)
+			var snapshot model.ModelPricingSnapshot
+			requireTenantAPISuccess(t, recorder, &snapshot)
+			return snapshot
+		}
+		savePricing := func(userID int, scope string, ownerID int, change map[string]any) *httptest.ResponseRecorder {
+			t.Helper()
+			return callPricing(http.MethodPatch, "/api/models/pricing", map[string]any{
+				"owner_scope": scope,
+				"owner_id":    ownerID,
+				"changes":     []map[string]any{change},
+			}, userID, UpdateScopedModelPricingConfig)
+		}
+
+		publicSnapshot := loadPricing(root.Id, model.ResourceScopePublic, 0)
+		require.Len(t, publicSnapshot.Entries, 1)
+		for _, tc := range []struct {
+			name   string
+			userID int
+		}{
+			{name: "ordinary admin", userID: admin.Id},
+			{name: "organization admin", userID: orgAdmin.Id},
+		} {
+			recorder := callPricing(http.MethodPatch, "/api/models/pricing", map[string]any{
+				"owner_scope": model.ResourceScopePublic,
+				"changes": []map[string]any{{
+					"model_name":       pricingModel,
+					"expected_version": publicSnapshot.EmptyVersion,
+					"pricing":          map[string]any{"ModelRatio": 9.0},
+				}},
+			}, tc.userID, UpdateScopedModelPricingConfig)
+			requireTenantAPIFailure(t, recorder, http.StatusForbidden, "Model pricing is managed by a super administrator.")
+		}
+
+		orgBefore := loadPricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id)
+		require.Len(t, orgBefore.Entries, 1)
+		assert.Equal(t, orgBefore.EmptyVersion, orgBefore.Entries[0].Version)
+		assert.Empty(t, orgBefore.Entries[0].Configured)
+
+		recorder := savePricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id, map[string]any{
+			"model_name":       pricingModel,
+			"expected_version": orgBefore.EmptyVersion,
+			"pricing":          map[string]any{"ModelRatio": 2.0, "CompletionRatio": 4.0},
+		})
+		requireTenantAPISuccess(t, recorder, nil)
+
+		orgSaved := loadPricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id)
+		require.Len(t, orgSaved.Entries, 1)
+		assert.NotEqual(t, orgSaved.EmptyVersion, orgSaved.Entries[0].Version)
+		assert.Equal(t, 2.0, orgSaved.Entries[0].Configured["ModelRatio"])
+		assert.Equal(t, 4.0, orgSaved.Entries[0].Configured["CompletionRatio"])
+
+		recorder = savePricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id, map[string]any{
+			"model_name":       pricingModel,
+			"expected_version": orgBefore.EmptyVersion,
+			"pricing":          map[string]any{"ModelRatio": 5.0},
+		})
+		requireTenantAPIFailure(t, recorder, http.StatusConflict, fmt.Sprintf("%v: %s", model.ErrModelPricingConflict, pricingModel))
+
+		teamBefore := loadPricing(teamOwner.Id, model.ResourceScopeTeam, team.Id)
+		require.Len(t, teamBefore.Entries, 1)
+		assert.Equal(t, teamBefore.EmptyVersion, teamBefore.Entries[0].Version)
+		requireTenantAPISuccess(t, savePricing(teamOwner.Id, model.ResourceScopeTeam, team.Id, map[string]any{
+			"model_name":       pricingModel,
+			"expected_version": teamBefore.EmptyVersion,
+			"pricing":          map[string]any{"ModelRatio": 3.0},
+		}), nil)
+
+		projectBefore := loadPricing(projectOwner.Id, model.ResourceScopeProject, project.Id)
+		require.Len(t, projectBefore.Entries, 1)
+		assert.Equal(t, projectBefore.EmptyVersion, projectBefore.Entries[0].Version)
+		requireTenantAPISuccess(t, savePricing(projectOwner.Id, model.ResourceScopeProject, project.Id, map[string]any{
+			"model_name":       pricingModel,
+			"expected_version": projectBefore.EmptyVersion,
+			"pricing":          map[string]any{"ModelRatio": 4.0},
+		}), nil)
+
+		// 上级管理者可查看下级归属定价，下级管理者不能越级操作。
+		teamByOrgAdmin := loadPricing(orgAdmin.Id, model.ResourceScopeTeam, team.Id)
+		require.Len(t, teamByOrgAdmin.Entries, 1)
+		assert.Equal(t, 3.0, teamByOrgAdmin.Entries[0].Configured["ModelRatio"])
+		projectByTeamOwner := loadPricing(teamOwner.Id, model.ResourceScopeProject, project.Id)
+		require.Len(t, projectByTeamOwner.Entries, 1)
+		assert.Equal(t, 4.0, projectByTeamOwner.Entries[0].Configured["ModelRatio"])
+
+		for _, tc := range []struct {
+			name    string
+			userID  int
+			scope   string
+			ownerID int
+		}{
+			{name: "team owner reads organization", userID: teamOwner.Id, scope: model.ResourceScopeOrganization, ownerID: org.Id},
+			{name: "project owner reads organization", userID: projectOwner.Id, scope: model.ResourceScopeOrganization, ownerID: org.Id},
+			{name: "project owner reads team", userID: projectOwner.Id, scope: model.ResourceScopeTeam, ownerID: team.Id},
+			{name: "outsider reads organization", userID: outsider.Id, scope: model.ResourceScopeOrganization, ownerID: org.Id},
+			{name: "outsider reads team", userID: outsider.Id, scope: model.ResourceScopeTeam, ownerID: team.Id},
+			{name: "outsider reads project", userID: outsider.Id, scope: model.ResourceScopeProject, ownerID: project.Id},
+		} {
+			rec := callPricing(http.MethodGet, pricingTarget(tc.scope, tc.ownerID), nil, tc.userID, GetScopedModelPricingConfig)
+			requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		}
+
+		// 全局管理员可查看组织归属定价，但团队与项目归属属于组织内部资源不开放管理。
+		require.Len(t, loadPricing(admin.Id, model.ResourceScopeOrganization, org.Id).Entries, 1)
+		for _, tc := range []struct {
+			scope   string
+			ownerID int
+		}{
+			{scope: model.ResourceScopeTeam, ownerID: team.Id},
+			{scope: model.ResourceScopeProject, ownerID: project.Id},
+		} {
+			rec := callPricing(http.MethodGet, pricingTarget(tc.scope, tc.ownerID), nil, admin.Id, GetScopedModelPricingConfig)
+			requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+			rec = callPricing(http.MethodPatch, "/api/models/pricing", map[string]any{
+				"owner_scope": tc.scope,
+				"owner_id":    tc.ownerID,
+				"changes": []map[string]any{{
+					"model_name":       pricingModel,
+					"expected_version": "any",
+					"reset":            true,
+				}},
+			}, admin.Id, UpdateScopedModelPricingConfig)
+			requireTenantAPIFailure(t, rec, http.StatusForbidden, "Permission denied")
+		}
+
+		recorder = callPricing(http.MethodPost, "/api/models/pricing/preview", map[string]any{
+			"owner_scope": model.ResourceScopeOrganization,
+			"owner_id":    org.Id,
+			"model_name":  pricingModel,
+			"pricing":     map[string]any{"ModelRatio": 6.0},
+		}, orgAdmin.Id, PreviewScopedModelPricing)
+		var preview model.ModelPricingDescription
+		requireTenantAPISuccess(t, recorder, &preview)
+		assert.Equal(t, 6.0, preview.Effective["ModelRatio"])
+
+		requireTenantAPISuccess(t, savePricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id, map[string]any{
+			"model_name":       pricingModel,
+			"expected_version": orgSaved.Entries[0].Version,
+			"reset":            true,
+		}), nil)
+		orgReset := loadPricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id)
+		require.Len(t, orgReset.Entries, 1)
+		assert.Equal(t, orgReset.EmptyVersion, orgReset.Entries[0].Version)
+		assert.Empty(t, orgReset.Entries[0].Configured)
+
+		// 全局管理员可维护组织归属定价。
+		requireTenantAPISuccess(t, savePricing(admin.Id, model.ResourceScopeOrganization, org.Id, map[string]any{
+			"model_name":       pricingModel,
+			"expected_version": orgReset.Entries[0].Version,
+			"pricing":          map[string]any{"ModelRatio": 2.5},
+		}), nil)
+
+		recorder = callPricing(http.MethodGet, "/api/models/pricing?owner_scope=organization&model="+pricingModel, nil, orgAdmin.Id, GetScopedModelPricingConfig)
+		requireTenantAPIFailure(t, recorder, http.StatusOK, "Resource scope owner is required")
+
+		// 删除模型并清理定价：租户归属由对应管理者执行，公共归属仍限超级管理员。
+		recorder = callPricing(http.MethodPost, "/api/models/", map[string]any{
+			"model_name": "scope-pricing-delete", "status": 1,
+			"owner_scope": model.ResourceScopeOrganization, "owner_id": org.Id,
+		}, orgAdmin.Id, CreateModelMeta)
+		var created model.Model
+		requireTenantAPISuccess(t, recorder, &created)
+		require.NotZero(t, created.Id)
+		deleteBefore, err := model.GetTenantModelPricingSnapshot(model.ResourceScopeOrganization, org.Id, []string{"scope-pricing-delete"})
+		require.NoError(t, err)
+		require.Len(t, deleteBefore.Entries, 1)
+		requireTenantAPISuccess(t, savePricing(orgAdmin.Id, model.ResourceScopeOrganization, org.Id, map[string]any{
+			"model_name":       "scope-pricing-delete",
+			"expected_version": deleteBefore.Entries[0].Version,
+			"pricing":          map[string]any{"ModelRatio": 7.0},
+		}), nil)
+		deleteID := strconv.Itoa(created.Id)
+		recorder = callPricing(http.MethodDelete, "/api/models/"+deleteID+"?remove_pricing=true", nil, orgAdmin.Id, DeleteModelMeta, gin.Param{Key: "id", Value: deleteID})
+		requireTenantAPISuccess(t, recorder, nil)
+		deleteAfter, err := model.GetTenantModelPricingSnapshot(model.ResourceScopeOrganization, org.Id, []string{"scope-pricing-delete"})
+		require.NoError(t, err)
+		require.Len(t, deleteAfter.Entries, 1)
+		assert.Equal(t, deleteAfter.EmptyVersion, deleteAfter.Entries[0].Version)
+		assert.Empty(t, deleteAfter.Entries[0].Configured)
+
+		recorder = callPricing(http.MethodPost, "/api/models/", map[string]any{
+			"model_name": "scope-pricing-public-delete", "status": 1,
+		}, admin.Id, CreateModelMeta)
+		var publicCreated model.Model
+		requireTenantAPISuccess(t, recorder, &publicCreated)
+		publicID := strconv.Itoa(publicCreated.Id)
+		publicParam := gin.Param{Key: "id", Value: publicID}
+		recorder = callPricing(http.MethodDelete, "/api/models/"+publicID+"?remove_pricing=true", nil, admin.Id, DeleteModelMeta, publicParam)
+		requireTenantAPIFailure(t, recorder, http.StatusForbidden, "Model pricing is managed by a super administrator.")
+		recorder = callPricing(http.MethodDelete, "/api/models/"+publicID, nil, admin.Id, DeleteModelMeta, publicParam)
+		requireTenantAPISuccess(t, recorder, nil)
+	})
+}
+
+func TestTenantModelListWhitelistAndOverride(t *testing.T) {
+	db := setupTenantTestDB(t)
+
+	admin := seedTenantUser(t, db, "wl-admin", common.RoleAdminUser)
+	orgAdmin := seedTenantUser(t, db, "wl-org-admin", common.RoleCommonUser)
+	openOrgAdmin := seedTenantUser(t, db, "wl-open-org-admin", common.RoleCommonUser)
+	teamOwner := seedTenantUser(t, db, "wl-team-owner", common.RoleCommonUser)
+	outsider := seedTenantUser(t, db, "wl-outsider", common.RoleCommonUser)
+
+	org := model.Organization{
+		Name:         "WhitelistOrg",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, Models: model.StringList{"gpt-4o", "gpt-4o-mini"}},
+		CreatedBy:    admin.Id,
+	}
+	require.NoError(t, db.Create(&org).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: org.Id, UserId: orgAdmin.Id, Role: model.OrganizationRoleAdmin}).Error)
+
+	openOrg := model.Organization{
+		Name:         "OpenOrg",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled},
+		CreatedBy:    admin.Id,
+	}
+	require.NoError(t, db.Create(&openOrg).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: openOrg.Id, UserId: openOrgAdmin.Id, Role: model.OrganizationRoleAdmin}).Error)
+
+	// 团队白名单与组织白名单取交集，只保留 gpt-4o-mini。
+	team := model.Team{
+		OrganizationId: org.Id,
+		Name:           "WhitelistTeam",
+		OwnerId:        teamOwner.Id,
+		TenantPolicy:   model.TenantPolicy{Status: model.TenantStatusEnabled, Models: model.StringList{"gpt-4o-mini"}},
+		CreatedBy:      admin.Id,
+	}
+	require.NoError(t, db.Create(&team).Error)
+
+	vendorA := model.Vendor{Name: "WhitelistVendorA"}
+	vendorB := model.Vendor{Name: "WhitelistVendorB"}
+	vendorC := model.Vendor{Name: "WhitelistVendorC"}
+	require.NoError(t, db.Create(&vendorA).Error)
+	require.NoError(t, db.Create(&vendorB).Error)
+	require.NoError(t, db.Create(&vendorC).Error)
+
+	public4o := model.Model{ModelName: "gpt-4o", Description: "public 4o", VendorID: vendorA.Id, Status: 1, SyncOfficial: 1}
+	publicMini := model.Model{ModelName: "gpt-4o-mini", Description: "public mini", VendorID: vendorB.Id, Status: 1, SyncOfficial: 1}
+	publicClaude := model.Model{ModelName: "claude-3", Description: "public claude", VendorID: vendorC.Id, Status: 1, SyncOfficial: 1}
+	publicPrefix := model.Model{ModelName: "gpt-4", NameRule: model.NameRulePrefix, Description: "prefix rule", VendorID: vendorB.Id, Status: 1, SyncOfficial: 1}
+	for _, record := range []*model.Model{&public4o, &publicMini, &publicClaude, &publicPrefix} {
+		require.NoError(t, db.Create(record).Error)
+	}
+	require.NoError(t, db.Create(&model.Channel{
+		Type: constant.ChannelTypeOpenAI, Key: "wl-key", Status: common.ChannelStatusEnabled,
+		Name: "wl-channel", Group: "default", Models: "gpt-4o-mini,claude-3,channel-only",
+	}).Error)
+
+	type modelListPage struct {
+		Items        []model.Model   `json:"items"`
+		Total        int             `json:"total"`
+		VendorCounts map[int64]int64 `json:"vendor_counts"`
+	}
+	listPage := func(userID int, query string) modelListPage {
+		t.Helper()
+		_, rec := callTenantHandler(t, http.MethodGet, "/api/models/"+query, nil, userID, GetAllModelsMeta)
+		var page modelListPage
+		requireTenantAPISuccess(t, rec, &page)
+		return page
+	}
+	modelIDs := func(items []model.Model) []int {
+		ids := make([]int, 0, len(items))
+		for _, item := range items {
+			ids = append(ids, item.Id)
+		}
+		return ids
+	}
+
+	t.Run("organization whitelist filters public models and merges managed entities", func(t *testing.T) {
+		page := listPage(orgAdmin.Id, "?page_size=100")
+		assert.Equal(t, 3, page.Total)
+		assert.ElementsMatch(t, []int{public4o.Id, publicMini.Id, publicPrefix.Id}, modelIDs(page.Items))
+		assert.EqualValues(t, 1, page.VendorCounts[int64(vendorA.Id)])
+		assert.EqualValues(t, 2, page.VendorCounts[int64(vendorB.Id)])
+		assert.NotContains(t, page.VendorCounts, int64(vendorC.Id))
+	})
+
+	t.Run("parent and child whitelist intersect", func(t *testing.T) {
+		page := listPage(teamOwner.Id, "?page_size=100")
+		assert.Equal(t, 2, page.Total)
+		assert.ElementsMatch(t, []int{publicMini.Id, publicPrefix.Id}, modelIDs(page.Items))
+	})
+
+	t.Run("empty whitelist allows every public model", func(t *testing.T) {
+		page := listPage(openOrgAdmin.Id, "?page_size=100")
+		assert.Equal(t, 4, page.Total)
+		assert.ElementsMatch(t, []int{public4o.Id, publicMini.Id, publicClaude.Id, publicPrefix.Id}, modelIDs(page.Items))
+	})
+
+	t.Run("outsider and global admin remain unrestricted", func(t *testing.T) {
+		for _, userID := range []int{admin.Id, outsider.Id} {
+			page := listPage(userID, "?page_size=100")
+			assert.Equal(t, 4, page.Total)
+			assert.ElementsMatch(t, []int{public4o.Id, publicMini.Id, publicClaude.Id, publicPrefix.Id}, modelIDs(page.Items))
+			assert.EqualValues(t, 1, page.VendorCounts[int64(vendorC.Id)])
+		}
+	})
+
+	t.Run("synthetic channel models follow whitelist", func(t *testing.T) {
+		restricted := listPage(orgAdmin.Id, "?include_channel_models=true&page_size=100")
+		assert.ElementsMatch(t, []int{public4o.Id, publicMini.Id, publicPrefix.Id}, modelIDs(restricted.Items))
+		assert.Equal(t, 3, restricted.Total)
+
+		unrestricted := listPage(outsider.Id, "?include_channel_models=true&page_size=100")
+		assert.Equal(t, 5, unrestricted.Total)
+		var names []string
+		for _, item := range unrestricted.Items {
+			names = append(names, item.ModelName)
+		}
+		assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4o-mini", "claude-3", "gpt-4", "channel-only"}, names)
+	})
+
+	t.Run("tenant override coexists with assigned public model and resolves at runtime", func(t *testing.T) {
+		_, rec := callTenantHandler(t, http.MethodPost, "/api/models/", map[string]any{
+			"model_name": "gpt-4o-mini", "description": "team override", "status": 1,
+			"model_info":  map[string]any{"region": "team"},
+			"owner_scope": model.ResourceScopeTeam, "owner_id": team.Id,
+		}, teamOwner.Id, CreateModelMeta)
+		var override model.Model
+		requireTenantAPISuccess(t, rec, &override)
+		assert.Equal(t, model.ResourceScopeTeam, override.OwnerScope)
+
+		// 已分配的公共模型与租户自有覆盖记录并存展示。
+		page := listPage(teamOwner.Id, "?page_size=100")
+		assert.Equal(t, 3, page.Total)
+		assert.ElementsMatch(t, []int{override.Id, publicMini.Id, publicPrefix.Id}, modelIDs(page.Items))
+		byID := make(map[int]model.Model, len(page.Items))
+		for _, item := range page.Items {
+			byID[item.Id] = item
+		}
+		assert.Equal(t, "team override", byID[override.Id].Description)
+		assert.Equal(t, model.JSONObject{"region": "team"}, byID[override.Id].ModelInfo)
+		assert.Equal(t, "public mini", byID[publicMini.Id].Description)
+
+		// 组织视角同时看到分配的公共模型与团队覆盖记录。
+		orgPage := listPage(orgAdmin.Id, "?page_size=100")
+		assert.Equal(t, 4, orgPage.Total)
+		assert.ElementsMatch(t, []int{public4o.Id, publicMini.Id, override.Id, publicPrefix.Id}, modelIDs(orgPage.Items))
+
+		resolved, err := model.ResolveModelMetadataForNamesWithTenant([]string{"gpt-4o-mini"}, &model.TenantContext{Organization: &org, Team: &team})
+		require.NoError(t, err)
+		require.NotNil(t, resolved["gpt-4o-mini"])
+		assert.Equal(t, override.Id, resolved["gpt-4o-mini"].Id)
+
+		_, infoRec := callTenantHandler(t, http.MethodGet, "/api/model/info", nil, teamOwner.Id, GetAdminModelInfo)
+		var infoItems []tenantModelInfoItemPayload
+		requireTenantAPISuccess(t, infoRec, &infoItems)
+		require.Len(t, infoItems, 2)
+		infoByModel := make(map[string]tenantModelInfoItemPayload, len(infoItems))
+		for _, item := range infoItems {
+			infoByModel[item.ModelName] = item
+		}
+		assert.Contains(t, infoByModel, "gpt-4o-mini")
+		assert.Contains(t, infoByModel, "gpt-4")
+		assert.Equal(t, override.Id, infoByModel["gpt-4o-mini"].Metadata.Id)
+
+		// 租户覆盖记录不影响其他租户看到公共元数据。
+		openPage := listPage(openOrgAdmin.Id, "?page_size=100")
+		assert.Equal(t, 4, openPage.Total)
+		assert.ElementsMatch(t, []int{public4o.Id, publicMini.Id, publicClaude.Id, publicPrefix.Id}, modelIDs(openPage.Items))
+	})
+
+	t.Run("organization-owned channel models are visible to the organization admin", func(t *testing.T) {
+		orgChannel := model.Channel{
+			Type: constant.ChannelTypeOpenAI, Key: "wl-org-key", Status: common.ChannelStatusEnabled,
+			Name: "wl-org-channel", Group: "default", Models: "org-channel-only,gpt-4o-mini",
+			ResourceScope: model.ResourceScope{OwnerScope: model.ResourceScopeOrganization, OwnerId: org.Id},
+		}
+		require.NoError(t, db.Create(&orgChannel).Error)
+		var publicChannel model.Channel
+		require.NoError(t, db.Where("name = ?", "wl-channel").First(&publicChannel).Error)
+		require.NoError(t, db.Create(&[]model.Ability{
+			{Group: "default", Model: "gpt-4o-mini", ChannelId: publicChannel.Id, Enabled: true},
+			{Group: "default", Model: "gpt-4o-mini", ChannelId: orgChannel.Id, Enabled: true},
+			{Group: "default", Model: "org-channel-only", ChannelId: orgChannel.Id, Enabled: true},
+		}).Error)
+
+		orgPage := listPage(orgAdmin.Id, "?include_channel_models=true&page_size=100")
+		var orgChannelModel *model.Model
+		for i := range orgPage.Items {
+			if orgPage.Items[i].ModelName == "org-channel-only" {
+				orgChannelModel = &orgPage.Items[i]
+				break
+			}
+		}
+		require.NotNil(t, orgChannelModel)
+		assert.Equal(t, model.ResourceScopeOrganization, orgChannelModel.OwnerScope)
+		assert.Equal(t, org.Id, orgChannelModel.OwnerId)
+		assert.Equal(t, model.NameRuleExact, orgChannelModel.NameRule)
+		assert.Equal(t, 1, orgChannelModel.ConfiguredChannelCount)
+		assert.Equal(t, []model.BoundChannel{{Name: "wl-org-channel", Type: constant.ChannelTypeOpenAI}}, orgChannelModel.BoundChannels)
+		assert.Equal(t, model.ModelSquareVisible, orgChannelModel.SquareState)
+
+		// 同名模型按归属并存：公共元数据行与组织渠道合成行分别展示，渠道统计按归属链隔离。
+		adminPage := listPage(admin.Id, "?include_channel_models=true&page_size=100")
+		var publicRow, orgRow *model.Model
+		for i := range adminPage.Items {
+			item := &adminPage.Items[i]
+			if item.ModelName != "gpt-4o-mini" {
+				continue
+			}
+			if item.IsPublicResourceScope() {
+				publicRow = item
+				continue
+			}
+			if item.OwnerScope == model.ResourceScopeOrganization && item.OwnerId == org.Id {
+				orgRow = item
+			}
+		}
+		require.NotNil(t, publicRow)
+		require.NotNil(t, orgRow)
+		assert.Equal(t, publicMini.Id, publicRow.Id)
+		assert.Equal(t, 1, publicRow.ConfiguredChannelCount)
+		assert.Equal(t, []model.BoundChannel{{Name: "wl-channel", Type: constant.ChannelTypeOpenAI}}, publicRow.BoundChannels)
+		assert.Equal(t, model.ModelSquareVisible, publicRow.SquareState)
+		assert.Zero(t, orgRow.Id)
+		assert.Equal(t, model.NameRuleExact, orgRow.NameRule)
+		assert.Equal(t, 2, orgRow.ConfiguredChannelCount)
+		assert.ElementsMatch(t, []model.BoundChannel{
+			{Name: "wl-channel", Type: constant.ChannelTypeOpenAI},
+			{Name: "wl-org-channel", Type: constant.ChannelTypeOpenAI},
+		}, orgRow.BoundChannels)
+		assert.Equal(t, model.ModelSquareVisible, orgRow.SquareState)
+
+		for _, tc := range []struct {
+			name   string
+			userID int
+		}{
+			{name: "other organization admin", userID: openOrgAdmin.Id},
+			{name: "outsider", userID: outsider.Id},
+		} {
+			page := listPage(tc.userID, "?include_channel_models=true&page_size=100")
+			for _, item := range page.Items {
+				assert.NotEqual(t, "org-channel-only", item.ModelName, tc.name)
+				assert.False(t, item.OwnerScope == model.ResourceScopeOrganization && item.OwnerId == org.Id, tc.name)
+			}
+		}
 	})
 }
 
@@ -5348,4 +6586,911 @@ func TestListModelsAndModelInfoFollowTenantChannelScope(t *testing.T) {
 	projectInfo := decodeModelInfo(modelInfo("/api/model/info?model=project-model", projectTenant))
 	require.Len(t, projectInfo, 1)
 	assert.Equal(t, "project-model", projectInfo[0].ModelName)
+}
+
+func TestTenantOrganizationInvitationAccessAndLifecycle(t *testing.T) {
+	db := setupTenantTestDB(t)
+	require.NoError(t, i18n.Init())
+	admin := seedTenantUser(t, db, "tenant-invite-admin", common.RoleAdminUser)
+	orgAdmin := seedTenantUser(t, db, "tenant-invite-owner", common.RoleCommonUser)
+	orgMember := seedTenantUser(t, db, "tenant-invite-member", common.RoleCommonUser)
+	outsider := seedTenantUser(t, db, "tenant-invite-outsider", common.RoleCommonUser)
+	now := common.GetTimestamp()
+
+	org := model.Organization{
+		Name:         "InviteOrg",
+		DisplayName:  "Invite Org",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&org).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{
+		OrganizationId: org.Id,
+		UserId:         orgAdmin.Id,
+		Role:           model.OrganizationRoleAdmin,
+		MaxBudget:      -1,
+		CreatedAt:      now,
+	}).Error)
+	require.NoError(t, db.Create(&model.OrganizationMember{
+		OrganizationId: org.Id,
+		UserId:         orgMember.Id,
+		Role:           model.OrganizationRoleMember,
+		MaxBudget:      -1,
+		CreatedAt:      now,
+	}).Error)
+	otherOrg := model.Organization{
+		Name:         "InviteOtherOrg",
+		DisplayName:  "Invite Other Org",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&otherOrg).Error)
+	otherInvitation := model.OrganizationInvitation{
+		OrganizationId: otherOrg.Id,
+		MaxUses:        1,
+		CreatedBy:      admin.Id,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	require.NoError(t, otherInvitation.Insert())
+
+	orgPath := "/api/organization/" + strconv.Itoa(org.Id)
+	orgParam := gin.Param{Key: "id", Value: strconv.Itoa(org.Id)}
+
+	_, recorder := callTenantHandler(t, http.MethodGet, orgPath+"/invitations", nil, outsider.Id, GetOrganizationInvitations, orgParam)
+	requireTenantAPIFailure(t, recorder, http.StatusNotFound, "Organization not found")
+	_, recorder = callTenantHandler(t, http.MethodGet, orgPath+"/invitations", nil, orgMember.Id, GetOrganizationInvitations, orgParam)
+	requireTenantAPIFailure(t, recorder, http.StatusForbidden, "Permission denied")
+	_, recorder = callTenantHandler(t, http.MethodPost, orgPath+"/invitations", map[string]any{"max_uses": 1}, orgMember.Id, CreateOrganizationInvitation, orgParam)
+	requireTenantAPIFailure(t, recorder, http.StatusForbidden, "Permission denied")
+
+	_, recorder = callTenantHandler(t, http.MethodGet, orgPath+"/invitations", nil, orgAdmin.Id, GetOrganizationInvitations, orgParam)
+	var emptyInvitations []model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &emptyInvitations)
+	assert.Empty(t, emptyInvitations)
+	_, recorder = callTenantHandler(t, http.MethodGet, orgPath+"/invitations", nil, admin.Id, GetOrganizationInvitations, orgParam)
+	var adminVisible []model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &adminVisible)
+	assert.Empty(t, adminVisible)
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "negative uses", body: map[string]any{"max_uses": -1, "expires_in_minutes": 0}},
+		{name: "uses above limit", body: map[string]any{"max_uses": maxOrganizationInvitationUses + 1, "expires_in_minutes": 0}},
+		{name: "negative expiry", body: map[string]any{"max_uses": 0, "expires_in_minutes": -1}},
+		{name: "expiry above limit", body: map[string]any{"max_uses": 0, "expires_in_minutes": maxOrganizationInvitationExpiryMinutes + 1}},
+	} {
+		t.Run("create validation/"+tc.name, func(t *testing.T) {
+			_, rec := callTenantHandler(t, http.MethodPost, orgPath+"/invitations", tc.body, orgAdmin.Id, CreateOrganizationInvitation, orgParam)
+			requireTenantAPIFailure(t, rec, http.StatusOK, "Invalid invitation settings")
+		})
+	}
+
+	_, recorder = callTenantHandler(t, http.MethodPost, orgPath+"/invitations", map[string]any{
+		"max_uses":           1,
+		"expires_in_minutes": 0,
+	}, orgAdmin.Id, CreateOrganizationInvitation, orgParam)
+	var oneTime model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &oneTime)
+	assert.NotEmpty(t, oneTime.Token)
+	assert.LessOrEqual(t, len(oneTime.Token), 64)
+	assert.Equal(t, org.Id, oneTime.OrganizationId)
+	assert.Equal(t, 1, oneTime.MaxUses)
+	assert.Zero(t, oneTime.UsedCount)
+	assert.Zero(t, oneTime.ExpiresAt)
+	assert.Zero(t, oneTime.RevokedAt)
+	assert.Equal(t, orgAdmin.Id, oneTime.CreatedBy)
+
+	beforeCreate := common.GetTimestamp()
+	_, recorder = callTenantHandler(t, http.MethodPost, orgPath+"/invitations", map[string]any{
+		"max_uses":           5,
+		"expires_in_minutes": 60,
+	}, orgAdmin.Id, CreateOrganizationInvitation, orgParam)
+	afterCreate := common.GetTimestamp()
+	var limited model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &limited)
+	assert.Equal(t, 5, limited.MaxUses)
+	assert.GreaterOrEqual(t, limited.ExpiresAt, beforeCreate+3600)
+	assert.LessOrEqual(t, limited.ExpiresAt, afterCreate+3600)
+
+	_, recorder = callTenantHandler(t, http.MethodGet, orgPath+"/invitations", nil, admin.Id, GetOrganizationInvitations, orgParam)
+	var invitations []model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &invitations)
+	require.Len(t, invitations, 2)
+	assert.Equal(t, limited.Id, invitations[0].Id)
+	assert.Equal(t, oneTime.Id, invitations[1].Id)
+
+	revokePath := orgPath + "/invitations/"
+	_, recorder = callTenantHandler(t, http.MethodDelete, revokePath+"abc", nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, gin.Param{Key: "invitation_id", Value: "abc"})
+	requireTenantAPIFailure(t, recorder, http.StatusBadRequest, "Invalid parameters")
+	_, recorder = callTenantHandler(t, http.MethodDelete, revokePath+"99999", nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, gin.Param{Key: "invitation_id", Value: "99999"})
+	requireTenantAPIFailure(t, recorder, http.StatusNotFound, "Invitation link not found")
+	_, recorder = callTenantHandler(t, http.MethodDelete, revokePath+strconv.Itoa(otherInvitation.Id), nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, gin.Param{Key: "invitation_id", Value: strconv.Itoa(otherInvitation.Id)})
+	requireTenantAPIFailure(t, recorder, http.StatusNotFound, "Invitation link not found")
+	var storedOther model.OrganizationInvitation
+	require.NoError(t, db.First(&storedOther, otherInvitation.Id).Error)
+	assert.Zero(t, storedOther.RevokedAt)
+
+	_, recorder = callTenantHandler(t, http.MethodDelete, revokePath+strconv.Itoa(limited.Id), nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, gin.Param{Key: "invitation_id", Value: strconv.Itoa(limited.Id)})
+	var revoked model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &revoked)
+	assert.Greater(t, revoked.RevokedAt, int64(0))
+	_, recorder = callTenantHandler(t, http.MethodDelete, revokePath+strconv.Itoa(limited.Id), nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, gin.Param{Key: "invitation_id", Value: strconv.Itoa(limited.Id)})
+	var revokedAgain model.OrganizationInvitation
+	requireTenantAPISuccess(t, recorder, &revokedAgain)
+	assert.Equal(t, revoked.RevokedAt, revokedAgain.RevokedAt)
+
+	expired := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 0, ExpiresAt: now - 10, CreatedBy: orgAdmin.Id, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, expired.Insert())
+	exhausted := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 1, UsedCount: 1, CreatedBy: orgAdmin.Id, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, exhausted.Insert())
+	blockedOrg := model.Organization{
+		Name:         "InviteBlockedOrg",
+		DisplayName:  "Blocked Org",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusBlocked, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&blockedOrg).Error)
+	// Status 带 default:1 标签，创建后再显式置为封禁状态。
+	require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", blockedOrg.Id).Update("status", model.TenantStatusBlocked).Error)
+	blockedOrg.Status = model.TenantStatusBlocked
+	blockedInvitation := model.OrganizationInvitation{OrganizationId: blockedOrg.Id, CreatedBy: orgAdmin.Id, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, blockedInvitation.Insert())
+
+	preview := func(token string) (*httptest.ResponseRecorder, organizationInvitationPreview) {
+		t.Helper()
+		_, rec := callTenantHandler(t, http.MethodGet, "/api/invitation/"+token, nil, 0, GetOrganizationInvitationPreview, gin.Param{Key: "token", Value: token})
+		var data organizationInvitationPreview
+		requireTenantAPISuccess(t, rec, &data)
+		return rec, data
+	}
+	_, previewData := preview(oneTime.Token)
+	assert.True(t, previewData.Valid)
+	assert.Equal(t, "InviteOrg", previewData.OrganizationName)
+	assert.Equal(t, "Invite Org", previewData.OrganizationDisplay)
+	assert.Equal(t, 1, previewData.MaxUses)
+	assert.Zero(t, previewData.UsedCount)
+	assert.Zero(t, previewData.ExpiresAt)
+
+	for _, tc := range []struct {
+		name   string
+		token  string
+		secret string
+	}{
+		{name: "unknown token", token: "unknown-invite-token"},
+		{name: "token too long", token: strings.Repeat("a", 65)},
+		{name: "empty token", token: ""},
+		{name: "revoked token", token: limited.Token, secret: "InviteOrg"},
+		{name: "expired token", token: expired.Token, secret: "InviteOrg"},
+		{name: "exhausted token", token: exhausted.Token, secret: "InviteOrg"},
+		{name: "blocked organization", token: blockedInvitation.Token, secret: "Blocked Org"},
+	} {
+		t.Run("preview/"+tc.name, func(t *testing.T) {
+			rec, data := preview(tc.token)
+			assert.Equal(t, organizationInvitationPreview{Valid: false}, data)
+			if tc.secret != "" {
+				assert.NotContains(t, rec.Body.String(), tc.secret)
+			}
+		})
+	}
+}
+
+func TestTenantOrganizationInvitationJoinRules(t *testing.T) {
+	db := setupTenantTestDB(t)
+	require.NoError(t, i18n.Init())
+	now := common.GetTimestamp()
+	org := model.Organization{
+		Name:         "JoinInviteOrg",
+		DisplayName:  "Join Invite Org",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&org).Error)
+	otherOrg := model.Organization{
+		Name:         "JoinOtherOrg",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&otherOrg).Error)
+
+	user1 := seedTenantUser(t, db, "invite-join-user1", common.RoleCommonUser)
+	user2 := seedTenantUser(t, db, "invite-join-user2", common.RoleCommonUser)
+	otherOrgUser := seedTenantUser(t, db, "invite-join-other", common.RoleCommonUser)
+	freshUsers := []*model.User{
+		seedTenantUser(t, db, "invite-join-fresh1", common.RoleCommonUser),
+		seedTenantUser(t, db, "invite-join-fresh2", common.RoleCommonUser),
+		seedTenantUser(t, db, "invite-join-fresh3", common.RoleCommonUser),
+		seedTenantUser(t, db, "invite-join-fresh4", common.RoleCommonUser),
+	}
+	require.NoError(t, db.Create(&model.OrganizationMember{
+		OrganizationId: otherOrg.Id,
+		UserId:         otherOrgUser.Id,
+		Role:           model.OrganizationRoleMember,
+		MaxBudget:      -1,
+		CreatedAt:      now,
+	}).Error)
+
+	join := func(token string, userId int) error {
+		return db.Transaction(func(tx *gorm.DB) error {
+			return model.JoinOrganizationByInvitationWithTx(tx, token, userId)
+		})
+	}
+
+	invitation := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 1, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, invitation.Insert())
+	require.NoError(t, join(invitation.Token, user1.Id))
+	member, err := model.GetOrganizationMember(org.Id, user1.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.OrganizationRoleMember, member.Role)
+	assert.Equal(t, int64(-1), member.MaxBudget)
+	var reloaded model.OrganizationInvitation
+	require.NoError(t, db.First(&reloaded, invitation.Id).Error)
+	assert.Equal(t, 1, reloaded.UsedCount)
+
+	assert.ErrorIs(t, join(invitation.Token, user2.Id), model.ErrOrganizationInvitationExhausted)
+	_, err = model.GetOrganizationMember(org.Id, user2.Id)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	secondInvitation := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 0, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, secondInvitation.Insert())
+	assert.ErrorIs(t, join(secondInvitation.Token, user1.Id), model.ErrOrganizationMemberAlreadyExists)
+	assert.ErrorIs(t, join(secondInvitation.Token, otherOrgUser.Id), model.ErrUserBelongsToAnotherOrganization)
+	var reloadedSecond model.OrganizationInvitation
+	require.NoError(t, db.First(&reloadedSecond, secondInvitation.Id).Error)
+	assert.Zero(t, reloadedSecond.UsedCount)
+
+	expired := model.OrganizationInvitation{OrganizationId: org.Id, ExpiresAt: now - 5, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, expired.Insert())
+	assert.ErrorIs(t, join(expired.Token, freshUsers[0].Id), model.ErrOrganizationInvitationExpired)
+
+	revoked := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 0, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, revoked.Insert())
+	_, err = model.RevokeOrganizationInvitation(org.Id, revoked.Id)
+	require.NoError(t, err)
+	assert.ErrorIs(t, join(revoked.Token, freshUsers[1].Id), model.ErrOrganizationInvitationInvalid)
+
+	blockedOrg := model.Organization{
+		Name:         "JoinBlockedOrg",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusBlocked, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&blockedOrg).Error)
+	require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", blockedOrg.Id).Update("status", model.TenantStatusBlocked).Error)
+	blockedOrg.Status = model.TenantStatusBlocked
+	blockedInvitation := model.OrganizationInvitation{OrganizationId: blockedOrg.Id, MaxUses: 0, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, blockedInvitation.Insert())
+	assert.ErrorIs(t, join(blockedInvitation.Token, freshUsers[2].Id), model.ErrOrganizationInvitationInvalid)
+	assert.ErrorIs(t, join(strings.Repeat("a", 65), freshUsers[3].Id), model.ErrOrganizationInvitationInvalid)
+	assert.ErrorIs(t, join("", freshUsers[3].Id), model.ErrOrganizationInvitationInvalid)
+
+	// 用户写入与邀请消费必须在同一事务内回滚。
+	rolledBack := model.User{
+		Username: "invite-join-rollback",
+		Password: "Test-password-123",
+		Role:     common.RoleCommonUser,
+		Status:   common.UserStatusEnabled,
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := rolledBack.InsertWithTx(tx, 0); err != nil {
+			return err
+		}
+		return model.JoinOrganizationByInvitationWithTx(tx, "missing-invite-token", rolledBack.Id)
+	})
+	assert.ErrorIs(t, err, model.ErrOrganizationInvitationInvalid)
+	var userCount int64
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", rolledBack.Username).Count(&userCount).Error)
+	assert.Zero(t, userCount)
+}
+
+func TestRegisterWithOrganizationInvitation(t *testing.T) {
+	db := setupTenantTestDB(t)
+	require.NoError(t, i18n.Init())
+	oldRegister, oldPasswordRegister, oldEmailVerification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, false
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = oldRegister, oldPasswordRegister, oldEmailVerification
+	})
+	now := common.GetTimestamp()
+	org := model.Organization{
+		Name:         "RegisterInviteOrg",
+		DisplayName:  "Register Invite Org",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&org).Error)
+	invitation := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 2, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, invitation.Insert())
+
+	registerUser := func(username, inviteToken string) *httptest.ResponseRecorder {
+		body := map[string]any{
+			"username": username,
+			"password": "Test-password-123",
+		}
+		if inviteToken != "" {
+			body["invite_token"] = inviteToken
+		}
+		_, recorder := callTenantHandler(t, http.MethodPost, "/api/user/register", body, 0, Register)
+		return recorder
+	}
+	requireRegisterSuccess := func(username, inviteToken string) {
+		t.Helper()
+		recorder := registerUser(username, inviteToken)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		response := decodeAPIResponse(t, recorder)
+		require.True(t, response.Success, recorder.Body.String())
+	}
+
+	requireRegisterSuccess("invite-user-1", invitation.Token)
+	var registered model.User
+	require.NoError(t, db.Where("username = ?", "invite-user-1").First(&registered).Error)
+	member, err := model.GetOrganizationMember(org.Id, registered.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.OrganizationRoleMember, member.Role)
+	assert.Equal(t, int64(-1), member.MaxBudget)
+	var reloaded model.OrganizationInvitation
+	require.NoError(t, db.First(&reloaded, invitation.Id).Error)
+	assert.Equal(t, 1, reloaded.UsedCount)
+
+	requireRegisterSuccess("invite-user-2", invitation.Token)
+	require.NoError(t, db.First(&reloaded, invitation.Id).Error)
+	assert.Equal(t, 2, reloaded.UsedCount)
+
+	recorder := registerUser("invite-user-3", invitation.Token)
+	requireTenantAPIFailure(t, recorder, http.StatusOK, "Invitation link has reached its usage limit")
+	var userCount int64
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "invite-user-3").Count(&userCount).Error)
+	assert.Zero(t, userCount)
+	require.NoError(t, db.First(&reloaded, invitation.Id).Error)
+	assert.Equal(t, 2, reloaded.UsedCount)
+
+	expired := model.OrganizationInvitation{OrganizationId: org.Id, ExpiresAt: now - 60, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, expired.Insert())
+	revoked := model.OrganizationInvitation{OrganizationId: org.Id, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, revoked.Insert())
+	_, err = model.RevokeOrganizationInvitation(org.Id, revoked.Id)
+	require.NoError(t, err)
+	blockedOrg := model.Organization{
+		Name:         "RegisterBlockedOrg",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusBlocked, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&blockedOrg).Error)
+	require.NoError(t, db.Model(&model.Organization{}).Where("id = ?", blockedOrg.Id).Update("status", model.TenantStatusBlocked).Error)
+	blockedOrg.Status = model.TenantStatusBlocked
+	blockedInvitation := model.OrganizationInvitation{OrganizationId: blockedOrg.Id, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, blockedInvitation.Insert())
+
+	for _, tc := range []struct {
+		username string
+		token    string
+		want     string
+	}{
+		{username: "invite-expired", token: expired.Token, want: "Invitation link has expired"},
+		{username: "invite-revoked", token: revoked.Token, want: "Invitation link is invalid or has been revoked"},
+		{username: "invite-unknown", token: "unknown-invite-token", want: "Invitation link is invalid or has been revoked"},
+		{username: "invite-blocked", token: blockedInvitation.Token, want: "Invitation link is invalid or has been revoked"},
+	} {
+		t.Run(tc.username, func(t *testing.T) {
+			rec := registerUser(tc.username, tc.token)
+			requireTenantAPIFailure(t, rec, http.StatusOK, tc.want)
+			var count int64
+			require.NoError(t, db.Model(&model.User{}).Where("username = ?", tc.username).Count(&count).Error)
+			assert.Zero(t, count)
+		})
+	}
+
+	requireRegisterSuccess("invite-plain", "")
+	var plainUser model.User
+	require.NoError(t, db.Where("username = ?", "invite-plain").First(&plainUser).Error)
+	var membershipCount int64
+	require.NoError(t, db.Model(&model.OrganizationMember{}).Where("user_id = ?", plainUser.Id).Count(&membershipCount).Error)
+	assert.Zero(t, membershipCount)
+}
+
+// tenantInvitationOAuthProvider 是组织邀请 OAuth 测试使用的可控 Provider。
+type tenantInvitationOAuthProvider struct {
+	prefix   string
+	taken    bool
+	existing *model.User
+}
+
+func (p *tenantInvitationOAuthProvider) GetName() string                       { return "Tenant Invite OAuth" }
+func (p *tenantInvitationOAuthProvider) IsEnabled() bool                       { return true }
+func (p *tenantInvitationOAuthProvider) IsUserIDTaken(string) bool             { return p.taken }
+func (p *tenantInvitationOAuthProvider) GetProviderPrefix() string             { return p.prefix }
+func (p *tenantInvitationOAuthProvider) ProviderUserIDColumn() string          { return "" }
+func (p *tenantInvitationOAuthProvider) SetProviderUserID(*model.User, string) {}
+func (p *tenantInvitationOAuthProvider) ExchangeToken(context.Context, string, *gin.Context) (*oauth.OAuthToken, error) {
+	return &oauth.OAuthToken{}, nil
+}
+func (p *tenantInvitationOAuthProvider) GetUserInfo(context.Context, *oauth.OAuthToken) (*oauth.OAuthUser, error) {
+	return &oauth.OAuthUser{ProviderUserID: "tenant-invite-oauth-user"}, nil
+}
+func (p *tenantInvitationOAuthProvider) FillUserByProviderID(user *model.User, _ string) error {
+	if p.existing == nil {
+		return gorm.ErrRecordNotFound
+	}
+	*user = *p.existing
+	return nil
+}
+
+func TestOAuthInvitationJoinsOrganizationForNewUsersOnly(t *testing.T) {
+	db := setupTenantTestDB(t)
+	require.NoError(t, i18n.Init())
+	oldRegister := common.RegisterEnabled
+	common.RegisterEnabled = true
+	t.Cleanup(func() { common.RegisterEnabled = oldRegister })
+	now := common.GetTimestamp()
+	org := model.Organization{
+		Name:         "OAuthInviteOrg",
+		DisplayName:  "OAuth Invite Org",
+		TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&org).Error)
+	invitation := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 2, CreatedBy: 1, CreatedAt: now, UpdatedAt: now}
+	require.NoError(t, invitation.Insert())
+
+	newOAuthContext := func() *gin.Context {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/oauth/tenant-invite-test", nil)
+		return ctx
+	}
+	provider := &tenantInvitationOAuthProvider{prefix: "tenantinvite_"}
+	user, migration, err := findOrCreateOAuthUser(newOAuthContext(), provider, &oauth.OAuthUser{ProviderUserID: "tenant-invite-oauth-user"}, &oauth.OAuthToken{}, "", invitation.Token)
+	require.NoError(t, err)
+	require.NotNil(t, user)
+	assert.Nil(t, migration)
+	assert.Positive(t, user.Id)
+	member, err := model.GetOrganizationMember(org.Id, user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.OrganizationRoleMember, member.Role)
+	var reloaded model.OrganizationInvitation
+	require.NoError(t, db.First(&reloaded, invitation.Id).Error)
+	assert.Equal(t, 1, reloaded.UsedCount)
+
+	existingProvider := &tenantInvitationOAuthProvider{prefix: "tenantinvite_", taken: true, existing: user}
+	existingUser, _, err := findOrCreateOAuthUser(newOAuthContext(), existingProvider, &oauth.OAuthUser{ProviderUserID: "tenant-invite-oauth-user"}, &oauth.OAuthToken{}, "", invitation.Token)
+	require.NoError(t, err)
+	require.NotNil(t, existingUser)
+	assert.Equal(t, user.Id, existingUser.Id)
+	require.NoError(t, db.First(&reloaded, invitation.Id).Error)
+	assert.Equal(t, 1, reloaded.UsedCount)
+	var memberCount int64
+	require.NoError(t, db.Model(&model.OrganizationMember{}).Where("organization_id = ?", org.Id).Count(&memberCount).Error)
+	assert.Equal(t, int64(1), memberCount)
+
+	// 无效邀请时新用户创建与 OAuth 绑定一起回滚，不留下孤儿账号。
+	invalidProvider := &tenantInvitationOAuthProvider{prefix: "tenantinvitebad_"}
+	_, _, err = findOrCreateOAuthUser(newOAuthContext(), invalidProvider, &oauth.OAuthUser{ProviderUserID: "tenant-invite-oauth-bad"}, &oauth.OAuthToken{}, "", "invalid-invite-token")
+	assert.ErrorIs(t, err, model.ErrOrganizationInvitationInvalid)
+	var orphanCount int64
+	require.NoError(t, db.Model(&model.User{}).Where("username LIKE ?", "tenantinvitebad_%").Count(&orphanCount).Error)
+	assert.Zero(t, orphanCount)
+}
+
+func setupOrganizationInvitationMatrixDB(t *testing.T, kind string, dbType common.DatabaseType, dsn string) {
+	t.Helper()
+
+	db, isolatedDSN := newAuditTestDatabase(t, kind, dsn)
+	t.Cleanup(func() {
+		if model.DB == nil {
+			return
+		}
+		if connection, err := model.DB.DB(); err == nil {
+			_ = connection.Close()
+		}
+	})
+	t.Setenv("LOG_SQL_DSN", "")
+	if kind == "sqlite" {
+		common.SQLitePath = isolatedDSN
+		t.Setenv("SQL_DSN", "local")
+	} else {
+		t.Setenv("SQL_DSN", isolatedDSN)
+	}
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dbType, dbType)
+}
+
+// TestOrganizationInvitationDatabaseMatrix 在 SQLite、MySQL、PostgreSQL 上验证邀请表的
+// 迁移（新库、升级、重复启动）以及创建、预览、撤销、注册消费和并发加入行为。
+func TestOrganizationInvitationDatabaseMatrix(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousRedis, previousMemory := common.RedisEnabled, common.MemoryCacheEnabled
+	previousMaster, previousSQLite := common.IsMasterNode, common.SQLitePath
+	common.IsMasterNode = true
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	t.Cleanup(func() {
+		common.IsMasterNode, common.SQLitePath = previousMaster, previousSQLite
+		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+	})
+
+	cases := []struct {
+		name, env string
+		dbType    common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "TEST_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn := os.Getenv(tc.env)
+			if tc.env != "" && dsn == "" {
+				t.Skip("set " + tc.env + " to run " + tc.name)
+			}
+
+			for _, upgrade := range []bool{false, true} {
+				t.Run(fmt.Sprintf("migration_upgrade=%v", upgrade), func(t *testing.T) {
+					setupOrganizationInvitationMatrixDB(t, tc.name, tc.dbType, dsn)
+					versionSQL := "SELECT version()"
+					if tc.name == "sqlite" {
+						versionSQL = "SELECT sqlite_version()"
+					}
+					var version string
+					require.NoError(t, model.DB.Raw(versionSQL).Scan(&version).Error)
+					t.Logf("database: %s %s", tc.name, version)
+
+					now := common.GetTimestamp()
+					var seededUser model.User
+					var seededOrg model.Organization
+					var seededMember model.OrganizationMember
+					if upgrade {
+						// 先以当前结构初始化并写入已有业务数据，再仅移除本次新增的邀请表，
+						// 模拟变更前数据库升级后的迁移与数据保留情况。
+						require.NoError(t, model.InitDB())
+						require.NoError(t, model.InitLogDB())
+						seededUser = model.User{Username: "matrix-existing-user", Password: "placeholder", AffCode: "matrix-existing-aff", Quota: 4321}
+						require.NoError(t, model.DB.Create(&seededUser).Error)
+						seededOrg = model.Organization{Name: "MatrixExistingOrg", TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+						require.NoError(t, model.DB.Create(&seededOrg).Error)
+						seededMember = model.OrganizationMember{OrganizationId: seededOrg.Id, UserId: seededUser.Id, Role: model.OrganizationRoleMember, MaxBudget: 123, CreatedAt: now}
+						require.NoError(t, model.DB.Create(&seededMember).Error)
+						require.True(t, model.DB.Migrator().HasTable(&model.OrganizationInvitation{}))
+						require.NoError(t, model.DB.Migrator().DropTable(&model.OrganizationInvitation{}))
+						require.False(t, model.DB.Migrator().HasTable(&model.OrganizationInvitation{}))
+						if connection, err := model.DB.DB(); err == nil {
+							require.NoError(t, connection.Close())
+						}
+					}
+
+					for i := range 2 {
+						if i > 0 {
+							if connection, err := model.DB.DB(); err == nil {
+								require.NoError(t, connection.Close())
+							}
+						}
+						require.NoError(t, model.InitDB())
+						require.NoError(t, model.InitLogDB())
+					}
+
+					db := model.DB
+					require.True(t, db.Migrator().HasTable(&model.OrganizationInvitation{}))
+					for _, column := range []string{"id", "organization_id", "token", "max_uses", "used_count", "expires_at", "revoked_at", "created_by", "created_at", "updated_at"} {
+						assert.True(t, db.Migrator().HasColumn(&model.OrganizationInvitation{}, column), "missing column %s", column)
+					}
+					if upgrade {
+						var user model.User
+						require.NoError(t, db.First(&user, seededUser.Id).Error)
+						assert.Equal(t, "matrix-existing-user", user.Username)
+						assert.Equal(t, 4321, user.Quota)
+						var member model.OrganizationMember
+						require.NoError(t, db.First(&member, seededMember.Id).Error)
+						assert.Equal(t, seededOrg.Id, member.OrganizationId)
+						assert.Equal(t, seededUser.Id, member.UserId)
+						assert.Equal(t, int64(123), member.MaxBudget)
+					}
+					org := model.Organization{Name: "MatrixInviteMigrationOrg", TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+					require.NoError(t, db.Create(&org).Error)
+					invitation := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 1, CreatedBy: 7}
+					require.NoError(t, invitation.Insert())
+					assert.Len(t, invitation.Token, 43)
+					var stored model.OrganizationInvitation
+					require.NoError(t, db.First(&stored, invitation.Id).Error)
+					assert.Equal(t, invitation.Token, stored.Token)
+					assert.Equal(t, 1, stored.MaxUses)
+					assert.Zero(t, stored.UsedCount)
+					assert.Zero(t, stored.ExpiresAt)
+					assert.Zero(t, stored.RevokedAt)
+					assert.Equal(t, 7, stored.CreatedBy)
+					require.Error(t, db.Create(&model.OrganizationInvitation{OrganizationId: org.Id, Token: stored.Token}).Error, "duplicate token must be rejected by unique index")
+					require.NoError(t, db.Create(&model.OrganizationInvitation{OrganizationId: org.Id, Token: strings.Repeat("t", 64)}).Error)
+				})
+			}
+
+			t.Run("runtime", func(t *testing.T) {
+				setupOrganizationInvitationMatrixDB(t, tc.name, tc.dbType, dsn)
+				require.NoError(t, model.InitDB())
+				require.NoError(t, model.InitLogDB())
+				require.NoError(t, i18n.Init())
+				db := model.DB
+				oldRegister, oldPasswordRegister, oldEmailVerification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+				common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, false
+				t.Cleanup(func() {
+					common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = oldRegister, oldPasswordRegister, oldEmailVerification
+				})
+				now := common.GetTimestamp()
+				orgAdmin := seedTenantUser(t, db, "matrix-invite-admin", common.RoleCommonUser)
+				org := model.Organization{Name: "MatrixRuntimeOrg", DisplayName: "Matrix Runtime Org", TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1}, CreatedAt: now, UpdatedAt: now}
+				require.NoError(t, db.Create(&org).Error)
+				require.NoError(t, db.Create(&model.OrganizationMember{OrganizationId: org.Id, UserId: orgAdmin.Id, Role: model.OrganizationRoleAdmin, MaxBudget: -1, CreatedAt: now}).Error)
+				orgPath := "/api/organization/" + strconv.Itoa(org.Id)
+				orgParam := gin.Param{Key: "id", Value: strconv.Itoa(org.Id)}
+
+				_, recorder := callTenantHandler(t, http.MethodPost, orgPath+"/invitations", map[string]any{"max_uses": 1, "expires_in_minutes": 60}, orgAdmin.Id, CreateOrganizationInvitation, orgParam)
+				var invitation model.OrganizationInvitation
+				requireTenantAPISuccess(t, recorder, &invitation)
+				require.NotEmpty(t, invitation.Token)
+
+				_, recorder = callTenantHandler(t, http.MethodGet, orgPath+"/invitations", nil, orgAdmin.Id, GetOrganizationInvitations, orgParam)
+				var listed []model.OrganizationInvitation
+				requireTenantAPISuccess(t, recorder, &listed)
+				require.Len(t, listed, 1)
+				assert.Equal(t, invitation.Id, listed[0].Id)
+
+				_, recorder = callTenantHandler(t, http.MethodGet, "/api/invitation/"+invitation.Token, nil, 0, GetOrganizationInvitationPreview, gin.Param{Key: "token", Value: invitation.Token})
+				var preview organizationInvitationPreview
+				requireTenantAPISuccess(t, recorder, &preview)
+				assert.True(t, preview.Valid)
+				assert.Equal(t, org.Name, preview.OrganizationName)
+				assert.Equal(t, org.DisplayName, preview.OrganizationDisplay)
+
+				register := func(username, token string) *httptest.ResponseRecorder {
+					body := map[string]any{"username": username, "password": "Test-password-123"}
+					if token != "" {
+						body["invite_token"] = token
+					}
+					_, rec := callTenantHandler(t, http.MethodPost, "/api/user/register", body, 0, Register)
+					return rec
+				}
+				recorder = register("mx-invite-1", invitation.Token)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				response := decodeAPIResponse(t, recorder)
+				require.True(t, response.Success, recorder.Body.String())
+				var registered model.User
+				require.NoError(t, db.Where("username = ?", "mx-invite-1").First(&registered).Error)
+				member, err := model.GetOrganizationMember(org.Id, registered.Id)
+				require.NoError(t, err)
+				assert.Equal(t, model.OrganizationRoleMember, member.Role)
+				assert.Equal(t, int64(-1), member.MaxBudget)
+				var stored model.OrganizationInvitation
+				require.NoError(t, db.First(&stored, invitation.Id).Error)
+				assert.Equal(t, 1, stored.UsedCount)
+
+				// 一次性链接用尽后注册失败，用户写入与邀请消费在同一事务内回滚。
+				recorder = register("mx-exhausted", invitation.Token)
+				requireTenantAPIFailure(t, recorder, http.StatusOK, "Invitation link has reached its usage limit")
+				var userCount int64
+				require.NoError(t, db.Model(&model.User{}).Where("username = ?", "mx-exhausted").Count(&userCount).Error)
+				assert.Zero(t, userCount)
+
+				revokePath := orgPath + "/invitations/" + strconv.Itoa(invitation.Id)
+				invitationParam := gin.Param{Key: "invitation_id", Value: strconv.Itoa(invitation.Id)}
+				_, recorder = callTenantHandler(t, http.MethodDelete, revokePath, nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, invitationParam)
+				var revoked model.OrganizationInvitation
+				requireTenantAPISuccess(t, recorder, &revoked)
+				require.Positive(t, revoked.RevokedAt)
+				_, recorder = callTenantHandler(t, http.MethodDelete, revokePath, nil, orgAdmin.Id, RevokeOrganizationInvitation, orgParam, invitationParam)
+				var revokedAgain model.OrganizationInvitation
+				requireTenantAPISuccess(t, recorder, &revokedAgain)
+				assert.Equal(t, revoked.RevokedAt, revokedAgain.RevokedAt)
+
+				// MySQL/PostgreSQL 验证行锁下的并发消费不会超发；SQLite 只验证顺序消费规则。
+				concurrent := model.OrganizationInvitation{OrganizationId: org.Id, MaxUses: 1, CreatedBy: orgAdmin.Id}
+				require.NoError(t, concurrent.Insert())
+				joinUsers := []*model.User{
+					seedTenantUser(t, db, "matrix-join-1", common.RoleCommonUser),
+					seedTenantUser(t, db, "matrix-join-2", common.RoleCommonUser),
+				}
+				if tc.name == "sqlite" {
+					require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+						return model.JoinOrganizationByInvitationWithTx(tx, concurrent.Token, joinUsers[0].Id)
+					}))
+					secondErr := db.Transaction(func(tx *gorm.DB) error {
+						return model.JoinOrganizationByInvitationWithTx(tx, concurrent.Token, joinUsers[1].Id)
+					})
+					assert.ErrorIs(t, secondErr, model.ErrOrganizationInvitationExhausted)
+				} else {
+					start := make(chan struct{})
+					results := make(chan error, len(joinUsers))
+					var wg sync.WaitGroup
+					for _, user := range joinUsers {
+						wg.Go(func() {
+							<-start
+							results <- db.Transaction(func(tx *gorm.DB) error {
+								return model.JoinOrganizationByInvitationWithTx(tx, concurrent.Token, user.Id)
+							})
+						})
+					}
+					close(start)
+					wg.Wait()
+					close(results)
+					var successCount, exhaustedCount int
+					for joinErr := range results {
+						if joinErr == nil {
+							successCount++
+							continue
+						}
+						assert.ErrorIs(t, joinErr, model.ErrOrganizationInvitationExhausted)
+						exhaustedCount++
+					}
+					assert.Equal(t, 1, successCount)
+					assert.Equal(t, 1, exhaustedCount)
+				}
+				var joinMembers int64
+				require.NoError(t, db.Model(&model.OrganizationMember{}).Where("organization_id = ? AND user_id IN ?", org.Id, []int{joinUsers[0].Id, joinUsers[1].Id}).Count(&joinMembers).Error)
+				assert.Equal(t, int64(1), joinMembers)
+				var joined model.OrganizationInvitation
+				require.NoError(t, db.First(&joined, concurrent.Id).Error)
+				assert.Equal(t, 1, joined.UsedCount)
+			})
+		})
+	}
+}
+
+func TestTenantAdminUserListIncludesOrganization(t *testing.T) {
+	db := setupTenantTestDB(t)
+	admin := seedTenantUser(t, db, "org-list-admin", common.RoleAdminUser)
+	root := seedTenantUser(t, db, "org-list-root", common.RoleRootUser)
+	member := seedTenantUser(t, db, "org-list-member", common.RoleCommonUser)
+	outsider := seedTenantUser(t, db, "org-list-outsider", common.RoleCommonUser)
+
+	_, recorder := callTenantHandler(t, http.MethodPost, "/api/organization/", map[string]any{
+		"name":         "Visible Org",
+		"display_name": "Visible Org Display",
+	}, root.Id, CreateOrganization)
+	var org model.Organization
+	requireTenantAPISuccess(t, recorder, &org)
+	orgParam := gin.Param{Key: "id", Value: strconv.Itoa(org.Id)}
+	_, recorder = callTenantHandler(t, http.MethodPost, "/api/organization/"+strconv.Itoa(org.Id)+"/members", map[string]any{
+		"user_id": member.Id,
+		"role":    model.OrganizationRoleAdmin,
+	}, admin.Id, AddOrganizationMember, orgParam)
+	requireTenantAPISuccess(t, recorder, nil)
+
+	_, recorder = callTenantHandler(t, http.MethodGet, "/api/user/?p=1&page_size=20", nil, admin.Id, GetAllUsers)
+	var page tenantPage[model.User]
+	requireTenantAPISuccess(t, recorder, &page)
+	require.Equal(t, 4, page.Total)
+	usersById := make(map[int]model.User, len(page.Items))
+	for _, item := range page.Items {
+		usersById[item.Id] = item
+	}
+	require.NotNil(t, usersById[member.Id].Organization)
+	assert.Equal(t, org.Id, usersById[member.Id].Organization.Id)
+	assert.Equal(t, "Visible Org", usersById[member.Id].Organization.Name)
+	assert.Equal(t, "Visible Org Display", usersById[member.Id].Organization.DisplayName)
+	assert.Equal(t, model.OrganizationRoleAdmin, usersById[member.Id].Organization.Role)
+	assert.Nil(t, usersById[outsider.Id].Organization)
+
+	_, recorder = callTenantHandler(t, http.MethodGet, "/api/user/search?keyword=org-list-member&p=1&page_size=20", nil, admin.Id, SearchUsers)
+	page = tenantPage[model.User]{}
+	requireTenantAPISuccess(t, recorder, &page)
+	require.Len(t, page.Items, 1)
+	require.NotNil(t, page.Items[0].Organization)
+	assert.Equal(t, org.Id, page.Items[0].Organization.Id)
+	assert.Equal(t, "Visible Org Display", page.Items[0].Organization.DisplayName)
+
+	ctx, detailRecorder := newAuthenticatedContext(t, http.MethodGet, "/api/user/1", nil, admin.Id)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(member.Id)}}
+	GetUser(ctx)
+	var detail model.User
+	requireTenantAPISuccess(t, detailRecorder, &detail)
+	require.NotNil(t, detail.Organization)
+	assert.Equal(t, org.Id, detail.Organization.Id)
+}
+
+func TestTenantAdminUserDeletionRemovesOrganizationMembership(t *testing.T) {
+	db := setupTenantTestDB(t)
+	root := seedTenantUser(t, db, "org-delete-root", common.RoleRootUser)
+	admin := seedTenantUser(t, db, "org-delete-admin", common.RoleAdminUser)
+	owner := seedTenantUser(t, db, "org-delete-owner", common.RoleCommonUser)
+	softTarget := seedTenantUser(t, db, "org-delete-soft", common.RoleCommonUser)
+	hardTarget := seedTenantUser(t, db, "org-delete-hard", common.RoleCommonUser)
+
+	_, recorder := callTenantHandler(t, http.MethodPost, "/api/organization/", map[string]any{"name": "Delete Org"}, root.Id, CreateOrganization)
+	var org model.Organization
+	requireTenantAPISuccess(t, recorder, &org)
+	orgParam := gin.Param{Key: "id", Value: strconv.Itoa(org.Id)}
+	orgMembersTarget := "/api/organization/" + strconv.Itoa(org.Id) + "/members"
+	_, recorder = callTenantHandler(t, http.MethodPost, orgMembersTarget, map[string]any{"user_id": owner.Id, "role": model.OrganizationRoleAdmin}, admin.Id, AddOrganizationMember, orgParam)
+	requireTenantAPISuccess(t, recorder, nil)
+	_, recorder = callTenantHandler(t, http.MethodPost, orgMembersTarget, map[string]any{"user_id": softTarget.Id}, admin.Id, AddOrganizationMember, orgParam)
+	requireTenantAPISuccess(t, recorder, nil)
+	_, recorder = callTenantHandler(t, http.MethodPost, orgMembersTarget, map[string]any{"user_id": hardTarget.Id}, admin.Id, AddOrganizationMember, orgParam)
+	requireTenantAPISuccess(t, recorder, nil)
+
+	_, recorder = callTenantHandler(t, http.MethodPost, "/api/team/", map[string]any{"organization_id": org.Id, "name": "Delete Team"}, owner.Id, CreateTeam)
+	var team tenantTeamPayload
+	requireTenantAPISuccess(t, recorder, &team)
+	teamParam := gin.Param{Key: "id", Value: strconv.Itoa(team.Id)}
+	teamMembersTarget := "/api/team/" + strconv.Itoa(team.Id) + "/members"
+	_, recorder = callTenantHandler(t, http.MethodPost, teamMembersTarget, map[string]any{"user_id": softTarget.Id, "role": model.TeamRoleUser}, owner.Id, AddTeamMember, teamParam)
+	requireTenantAPISuccess(t, recorder, nil)
+	_, recorder = callTenantHandler(t, http.MethodPost, teamMembersTarget, map[string]any{"user_id": hardTarget.Id, "role": model.TeamRoleUser}, owner.Id, AddTeamMember, teamParam)
+	requireTenantAPISuccess(t, recorder, nil)
+
+	_, recorder = callTenantHandler(t, http.MethodPost, "/api/project/", map[string]any{"team_id": team.Id, "name": "Delete Project"}, owner.Id, CreateProject)
+	var project model.Project
+	requireTenantAPISuccess(t, recorder, &project)
+	projectParam := gin.Param{Key: "id", Value: strconv.Itoa(project.Id)}
+	projectMembersTarget := "/api/project/" + strconv.Itoa(project.Id) + "/members"
+	_, recorder = callTenantHandler(t, http.MethodPost, projectMembersTarget, map[string]any{"user_id": softTarget.Id}, owner.Id, AddProjectMember, projectParam)
+	requireTenantAPISuccess(t, recorder, nil)
+	_, recorder = callTenantHandler(t, http.MethodPost, projectMembersTarget, map[string]any{"user_id": hardTarget.Id}, owner.Id, AddProjectMember, projectParam)
+	requireTenantAPISuccess(t, recorder, nil)
+
+	softOrgMember, err := model.GetOrganizationMember(org.Id, softTarget.Id)
+	require.NoError(t, err)
+	softTeamMember, err := model.GetTeamMember(team.Id, softTarget.Id)
+	require.NoError(t, err)
+	softProjectMember, err := model.GetProjectMember(project.Id, softTarget.Id)
+	require.NoError(t, err)
+
+	_, err = model.TopupTenantQuota(model.TenantQuotaTargetOrganization, org.Id, 1000, root.Id, "test")
+	require.NoError(t, err)
+	_, err = model.AllocateTenantQuota(model.TenantQuotaTargetOrganization, org.Id, model.TenantQuotaTargetTeam, team.Id, 400, root.Id, "test")
+	require.NoError(t, err)
+	_, err = model.AllocateTenantQuota(model.TenantQuotaTargetOrganization, org.Id, model.TenantQuotaTargetOrganizationMember, softOrgMember.Id, 100, root.Id, "test")
+	require.NoError(t, err)
+	_, err = model.AllocateTenantQuota(model.TenantQuotaTargetTeam, team.Id, model.TenantQuotaTargetTeamMember, softTeamMember.Id, 100, owner.Id, "test")
+	require.NoError(t, err)
+	_, err = model.AllocateTenantQuota(model.TenantQuotaTargetTeam, team.Id, model.TenantQuotaTargetProject, project.Id, 100, owner.Id, "test")
+	require.NoError(t, err)
+	_, err = model.AllocateTenantQuota(model.TenantQuotaTargetProject, project.Id, model.TenantQuotaTargetProjectMember, softProjectMember.Id, 50, owner.Id, "test")
+	require.NoError(t, err)
+
+	// 管理员通过用户管理删除（软删除）时，组织、团队和项目成员关系一并清理，并回收成员额度。
+	operation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, softTarget.Id))}
+	identity, proof := manageUserProof(t, db, operation)
+	recorder = performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"delete"}`, softTarget.Id), identity, proof)
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+
+	_, err = model.GetOrganizationMember(org.Id, softTarget.Id)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	_, err = model.GetTeamMember(team.Id, softTarget.Id)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	_, err = model.GetProjectMember(project.Id, softTarget.Id)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	orgQuota, orgQuotaOut, err := model.GetTenantQuotaBalance(model.TenantQuotaTargetOrganization, org.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(600), orgQuota)
+	assert.Equal(t, int64(400), orgQuotaOut)
+	teamQuota, teamQuotaOut, err := model.GetTenantQuotaBalance(model.TenantQuotaTargetTeam, team.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(300), teamQuota)
+	assert.Equal(t, int64(100), teamQuotaOut)
+	projectQuota, projectQuotaOut, err := model.GetTenantQuotaBalance(model.TenantQuotaTargetProject, project.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), projectQuota)
+	assert.Equal(t, int64(0), projectQuotaOut)
+
+	// 硬删除（DELETE /api/user/:id）同样清理组织、团队和项目成员关系。
+	hardOperation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, hardTarget.Id))}
+	hardProof := issueSecurityEnrollmentProof(t, identity, hardOperation, service.VerificationMethodPassword)
+	response := adminUserRequest(http.MethodDelete, "/api/user/:id", "", hardProof, identity, common.RoleRootUser, gin.Params{{Key: "id", Value: strconv.Itoa(hardTarget.Id)}}, DeleteUser)
+	require.Contains(t, response.Body.String(), `"success":true`)
+	_, err = model.GetUserById(hardTarget.Id, true)
+	assert.Error(t, err)
+	_, err = model.GetOrganizationMember(org.Id, hardTarget.Id)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	_, err = model.GetTeamMember(team.Id, hardTarget.Id)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	_, err = model.GetProjectMember(project.Id, hardTarget.Id)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }

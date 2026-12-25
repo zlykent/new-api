@@ -43,6 +43,16 @@ export interface RegisterPayload {
   verification_code?: string
   aff_code?: string
   turnstile?: string
+  invite_token?: string
+}
+
+export interface OrganizationInvitationPreview {
+  valid: boolean
+  organization_name?: string
+  organization_display_name?: string
+  expires_at?: number
+  max_uses?: number
+  used_count?: number
 }
 
 export interface PasswordResetPayload {

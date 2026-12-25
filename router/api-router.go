@@ -53,6 +53,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.POST("/oauth/email/bind", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.DisableCache(), controller.EmailBind)
 		// WeChat uses its existing authorization-code service.
 		apiRouter.GET("/oauth/wechat", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.WeChatAuth)
+		apiRouter.GET("/invitation/:token", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetOrganizationInvitationPreview)
 		apiRouter.POST("/oauth/wechat/bind", middleware.UserAuth(), middleware.CriticalRateLimit(), controller.WeChatBind)
 		apiRouter.GET("/oauth/telegram/login", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.TelegramLegacyAuth)
 		apiRouter.POST("/oauth/telegram/bind/start", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.TelegramLegacyAuth)
@@ -322,6 +323,9 @@ func SetApiRouter(router *gin.Engine) {
 			organizationRoute.POST("/:id/members", controller.AddOrganizationMember)
 			organizationRoute.PUT("/:id/members/:user_id", controller.UpdateOrganizationMember)
 			organizationRoute.DELETE("/:id/members/:user_id", controller.DeleteOrganizationMember)
+			organizationRoute.GET("/:id/invitations", controller.GetOrganizationInvitations)
+			organizationRoute.POST("/:id/invitations", controller.CreateOrganizationInvitation)
+			organizationRoute.DELETE("/:id/invitations/:invitation_id", controller.RevokeOrganizationInvitation)
 			organizationRoute.GET("/:id/tokens", controller.GetOrganizationTokens)
 			organizationRoute.GET("/:id/quota/grants", controller.GetOrganizationQuotaGrants)
 			organizationRoute.POST("/:id/quota/topup", controller.TopupOrganizationQuota)
@@ -448,12 +452,13 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		prefillGroupRoute := apiRouter.Group("/prefill_group")
-		prefillGroupRoute.Use(middleware.AdminAuth())
 		{
-			prefillGroupRoute.GET("/", controller.GetPrefillGroups)
-			prefillGroupRoute.POST("/", controller.CreatePrefillGroup)
-			prefillGroupRoute.PUT("/", controller.UpdatePrefillGroup)
-			prefillGroupRoute.DELETE("/:id", controller.DeletePrefillGroup)
+			// 预填组是渠道与模型页面共用的只读配置，租户管理员可读取用于表单选择；
+			// 增删改仍仅限全局管理员。
+			prefillGroupRoute.GET("/", middleware.TenantManagerAuth(), controller.GetPrefillGroups)
+			prefillGroupRoute.POST("/", middleware.AdminAuth(), controller.CreatePrefillGroup)
+			prefillGroupRoute.PUT("/", middleware.AdminAuth(), controller.UpdatePrefillGroup)
+			prefillGroupRoute.DELETE("/:id", middleware.AdminAuth(), controller.DeletePrefillGroup)
 		}
 
 		mjRoute := apiRouter.Group("/mj")
@@ -468,16 +473,17 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		vendorRoute := apiRouter.Group("/vendors")
-		vendorRoute.Use(middleware.AdminAuth())
 		{
-			vendorRoute.POST("/operations/preview", controller.PreviewVendorOperation)
-			vendorRoute.POST("/operations", controller.ApplyVendorOperation)
-			vendorRoute.GET("/", controller.GetAllVendors)
-			vendorRoute.GET("/search", controller.SearchVendors)
-			vendorRoute.GET("/:id", controller.GetVendorMeta)
-			vendorRoute.POST("/", controller.CreateVendorMeta)
-			vendorRoute.PUT("/", controller.UpdateVendorMeta)
-			vendorRoute.DELETE("/:id", controller.DeleteVendorMeta)
+			// 供应商名称与图标是模型页筛选、展示和编辑共用的全局基础数据，租户管理员可只读访问；
+			// 供应商的新增、修改、删除及批量归属调整仍仅限全局管理员。
+			vendorRoute.GET("/", middleware.TenantManagerAuth(), controller.GetAllVendors)
+			vendorRoute.GET("/search", middleware.TenantManagerAuth(), controller.SearchVendors)
+			vendorRoute.GET("/:id", middleware.TenantManagerAuth(), controller.GetVendorMeta)
+			vendorRoute.POST("/operations/preview", middleware.AdminAuth(), controller.PreviewVendorOperation)
+			vendorRoute.POST("/operations", middleware.AdminAuth(), controller.ApplyVendorOperation)
+			vendorRoute.POST("/", middleware.AdminAuth(), controller.CreateVendorMeta)
+			vendorRoute.PUT("/", middleware.AdminAuth(), controller.UpdateVendorMeta)
+			vendorRoute.DELETE("/:id", middleware.AdminAuth(), controller.DeleteVendorMeta)
 		}
 
 		modelsRoute := apiRouter.Group("/models")
@@ -488,6 +494,11 @@ func SetApiRouter(router *gin.Engine) {
 			modelsRoute.POST("/delete", controller.BatchDeleteModelMeta)
 			modelsRoute.GET("/missing", controller.GetMissingModels)
 			modelsRoute.GET("/square_usage", controller.GetModelSquareUsage)
+			// 按资源归属读写的模型定价接口，必须在 /:id 之前注册。
+			modelsRoute.GET("/pricing", controller.GetScopedModelPricingConfig)
+			modelsRoute.PATCH("/pricing", controller.UpdateScopedModelPricingConfig)
+			modelsRoute.POST("/pricing/preview", controller.PreviewScopedModelPricing)
+			modelsRoute.POST("/pricing/convert", controller.PreviewScopedModelPricingConversion)
 			modelsRoute.GET("/", controller.GetAllModelsMeta)
 			modelsRoute.GET("/search", controller.SearchModelsMeta)
 			modelsRoute.GET("/:id", controller.GetModelMeta)

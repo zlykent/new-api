@@ -32,15 +32,27 @@ import {
 } from '@/components/ui/tooltip'
 import {
   useCanEditModelPricing,
-  type ModelPricingConfig,
+  modelPricingScopeKey,
+  normalizeModelPricingScope,
+  useModelPricingAccess,
+  type ModelPricingEntry,
 } from '@/features/model-pricing/api'
 import { modelPricingDisplay } from '@/features/model-pricing/pricing'
 import { ModelPriceCell } from '@/features/pricing/components/model-price-cell'
 import { ResourceScopeBadge } from '@/features/tenants/components/resource-scope-badge'
-import { canManageResourceScope } from '@/features/tenants/lib/resource-scope'
-import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
+import {
+  canManageResourceScope,
+  normalizeResourceScope,
+  RESOURCE_SCOPE,
+} from '@/features/tenants/lib/resource-scope'
+import {
+  useDefaultResourceScopeTarget,
+  useIsGlobalAdmin,
+} from '@/features/tenants/lib/resource-scope-options'
+import { canAccessTenantResources } from '@/lib/admin-permissions'
 import { formatTimestampToDate } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getNameRuleConfig } from '../constants'
 import { parseModelTags, formatEndpointsDisplay } from '../lib'
@@ -53,23 +65,31 @@ import { useModels } from './models-provider'
 
 const EMPTY_VENDORS: Vendor[] = []
 
+// 表格定价快照按归属范围隔离，键为「范围键:模型名」或范围键。
+export type ModelPricingTableSnapshot = {
+  entries: Record<string, ModelPricingEntry>
+  states: Record<string, 'loading' | 'error'>
+}
+
 export function useModelsColumns(
   vendors: Vendor[] = EMPTY_VENDORS,
-  pricing?: ModelPricingConfig,
-  pricingState?: 'loading' | 'error'
+  pricing?: ModelPricingTableSnapshot
 ): ColumnDef<Model>[] {
   const { t } = useTranslation()
-  const canPrice = useCanEditModelPricing()
+  const isRoot = useCanEditModelPricing()
+  const canManagePricing = useModelPricingAccess()
   const isAdmin = useIsGlobalAdmin()
+  const canAccessTenant = useAuthStore((state) =>
+    canAccessTenantResources(state.auth.user)
+  )
+  const defaultTarget = useDefaultResourceScopeTarget()
+  // 非全局管理员存在可管理的组织、团队或项目时，可为公共模型保存自有参数。
+  const canOverridePublic =
+    !isAdmin && defaultTarget.scope !== RESOURCE_SCOPE.PUBLIC
   const { setCurrentRow, setOpen } = useModels()
   const vendorMap = useMemo(
     () => new Map(vendors.map((vendor) => [vendor.id, vendor])),
     [vendors]
-  )
-  const priceMap = useMemo(
-    () =>
-      new Map(pricing?.entries.map((entry) => [entry.model_name, entry]) ?? []),
-    [pricing]
   )
   return useMemo<ColumnDef<Model>[]>(() => {
     const rules = getNameRuleConfig(t)
@@ -110,6 +130,12 @@ export function useModelsColumns(
           const iconKey = model.icon || vendor?.icon || model.model_name[0]
           const canManage =
             model.id === 0 || canManageResourceScope(model.owner_scope, isAdmin)
+          // 公共模型的自定义参数可保存到当前用户可管理范围，不新建模型记录。
+          const canEdit =
+            canManage ||
+            (canOverridePublic &&
+              normalizeResourceScope(model.owner_scope) ===
+                RESOURCE_SCOPE.PUBLIC)
           return (
             <div className='flex max-w-[320px] min-w-0 items-start gap-2.5 py-1'>
               <span className='mt-1 flex size-6 shrink-0 items-center justify-center'>
@@ -117,7 +143,7 @@ export function useModelsColumns(
               </span>
               <div className='min-w-0 flex-1'>
                 <div className='flex min-w-0 items-center gap-1'>
-                  {canManage ? (
+                  {canEdit ? (
                     <Button
                       variant='link'
                       className='text-foreground h-auto min-w-0 shrink justify-start p-0 font-mono text-sm'
@@ -166,15 +192,12 @@ export function useModelsColumns(
         size: 190,
         enableSorting: false,
         meta: { mobileHidden: true },
-        cell: ({ row }) =>
-          row.original.id > 0 ? (
-            <ResourceScopeBadge
-              ownerScope={row.original.owner_scope}
-              ownerId={row.original.owner_id}
-            />
-          ) : (
-            <span className='text-muted-foreground text-sm'>—</span>
-          ),
+        cell: ({ row }) => (
+          <ResourceScopeBadge
+            ownerScope={row.original.owner_scope}
+            ownerId={row.original.owner_id}
+          />
+        ),
       },
       {
         id: 'pricing',
@@ -183,20 +206,29 @@ export function useModelsColumns(
         size: 225,
         enableSorting: false,
         cell: ({ row }) => {
-          if (!canPrice) {
+          const model = row.original
+          const scope = normalizeModelPricingScope({
+            ownerScope: model.owner_scope,
+            ownerId: model.owner_id,
+          })
+          const scopeKey = modelPricingScopeKey(scope)
+          if (!canManagePricing(scope)) {
             return (
               <span className='text-muted-foreground text-xs'>
-                {t('Super admin')}
+                {scope.ownerScope === RESOURCE_SCOPE.PUBLIC
+                  ? t('Super admin')
+                  : '—'}
               </span>
             )
           }
-          if (row.original.name_rule !== 0) {
+          if (model.name_rule !== 0) {
             return (
               <span className='text-muted-foreground text-xs'>
                 {t('Per matched model')}
               </span>
             )
           }
+          const pricingState = pricing?.states[scopeKey]
           if (pricingState) {
             return (
               <span className='text-muted-foreground text-xs'>
@@ -206,23 +238,23 @@ export function useModelsColumns(
               </span>
             )
           }
-          const entry = priceMap.get(row.original.model_name)
+          const entry = pricing?.entries[`${scopeKey}:${model.model_name}`]
           return (
             <Button
               variant='ghost'
               className='h-auto w-full max-w-full min-w-0 justify-start px-0 py-1 text-left font-normal hover:bg-transparent'
               aria-label={t('View pricing for {{model}}', {
-                model: row.original.model_name,
+                model: model.model_name,
               })}
               onClick={() => {
-                setCurrentRow(row.original)
+                setCurrentRow(model)
                 setOpen('price-model')
               }}
             >
               <ModelPriceCell
                 model={modelPricingDisplay(
                   entry ?? {
-                    model_name: row.original.model_name,
+                    model_name: model.model_name,
                     effective: {},
                   }
                 )}
@@ -315,7 +347,7 @@ export function useModelsColumns(
         header: t('Actions'),
         enableSorting: false,
         enableHiding: false,
-        size: canPrice ? 170 : 105,
+        size: isRoot || canAccessTenant ? 170 : 105,
         cell: ({ row }) => <DataTableRowActions row={row} />,
       },
       {
@@ -412,11 +444,13 @@ export function useModelsColumns(
     ]
   }, [
     t,
-    canPrice,
+    isRoot,
+    canAccessTenant,
+    canManagePricing,
     isAdmin,
     vendorMap,
-    priceMap,
-    pricingState,
+    pricing,
+    canOverridePublic,
     setCurrentRow,
     setOpen,
   ])

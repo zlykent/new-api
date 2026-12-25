@@ -30,7 +30,7 @@ import {
   clearPasswordEncryptionCache,
   encryptPassword,
 } from './lib/password-encryption'
-import { getAffiliateCode } from './lib/storage'
+import { getAffiliateCode, getInvitationTokenFromUrl } from './lib/storage'
 import type { TelegramAuthorization } from './lib/telegram-login'
 import type { VerificationOperation } from './secure-verification/types'
 import type {
@@ -40,6 +40,7 @@ import type {
   TwoFAPayload,
   RegisterPayload,
   ApiResponse,
+  OrganizationInvitationPreview,
 } from './types'
 
 // ============================================================================
@@ -178,12 +179,18 @@ export async function createOAuthAuthorization(
   proofToken?: string
 ): Promise<{ state: string; authorizationUrl?: string }> {
   const aff = intent === 'login' ? getAffiliateCode() : ''
+  const invitationToken = intent === 'login' ? getInvitationTokenFromUrl() : ''
+  const inviteToken =
+    invitationToken.length > 0 && invitationToken.length <= 64
+      ? invitationToken
+      : ''
   const res = await api.post(
     '/api/oauth/state',
     {
       provider,
       intent,
       aff: aff || undefined,
+      invite_token: inviteToken || undefined,
       scope: operation?.scope,
       ...(operation?.context ? { context: operation.context } : {}),
     },
@@ -224,8 +231,31 @@ export async function createOAuthFlow(
 }
 
 // WeChat login by authorization code
-export async function wechatLoginByCode(code: string): Promise<ApiResponse> {
-  const res = await api.get('/api/oauth/wechat', { params: { code } })
+export async function wechatLoginByCode(
+  code: string,
+  inviteToken?: string
+): Promise<ApiResponse> {
+  const trimmedInviteToken = inviteToken?.trim()
+  const res = await api.get('/api/oauth/wechat', {
+    params: {
+      code,
+      ...(trimmedInviteToken ? { invite_token: trimmedInviteToken } : {}),
+    },
+  })
+  return res.data
+}
+
+// 获取组织邀请链接公开预览，用于注册页展示即将加入的组织。
+export async function getOrganizationInvitationPreview(
+  token: string,
+  signal?: AbortSignal
+): Promise<ApiResponse<OrganizationInvitationPreview>> {
+  const res = await api.get(`/api/invitation/${encodeURIComponent(token)}`, {
+    skipAuthRefresh: true,
+    skipBusinessError: true,
+    skipErrorHandler: true,
+    signal,
+  })
   return res.data
 }
 

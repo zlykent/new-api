@@ -25,6 +25,7 @@ import { useTranslation } from 'react-i18next'
 import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useIsGlobalAdmin } from '@/features/tenants/lib/resource-scope-options'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { listDeployments } from './api'
@@ -65,9 +66,17 @@ function ModelsContent() {
   const { t } = useTranslation()
   const navigate = useNavigate({ from: '/models/$section' })
   const { tabCategory, setTabCategory, setOpen, setCurrentVendor } = useModels()
+  const isAdmin = useIsGlobalAdmin()
   const params = route.useParams()
-  const activeSection = (params.section ??
+  // 非全局管理员仅可访问模型元数据页，供应商与部署属于全局管理范围。
+  const visibleSections = isAdmin
+    ? MODELS_SECTION_IDS
+    : MODELS_SECTION_IDS.filter((section) => section === MODELS_DEFAULT_SECTION)
+  const requestedSection = (params.section ??
     MODELS_DEFAULT_SECTION) as ModelsSectionId
+  const activeSection = visibleSections.includes(requestedSection)
+    ? requestedSection
+    : MODELS_DEFAULT_SECTION
 
   // Deployment create dialog state
   const [createDeploymentOpen, setCreateDeploymentOpen] = useState(false)
@@ -130,7 +139,7 @@ function ModelsContent() {
           <div className='flex h-full min-h-0 flex-col gap-4'>
             <Tabs value={activeSection} onValueChange={handleSectionChange}>
               <TabsList className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'>
-                {MODELS_SECTION_IDS.map((section) => (
+                {visibleSections.map((section) => (
                   <TabsTrigger key={section} value={section}>
                     {t(SECTION_META[section].tabKey)}
                   </TabsTrigger>

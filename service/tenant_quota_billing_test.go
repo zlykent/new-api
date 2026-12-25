@@ -65,12 +65,15 @@ func seedTenantBillingHierarchy(t *testing.T, memberUserId int) tenantBillingFix
 	f := tenantBillingFixture{
 		org: model.Organization{
 			Name:         "tenant-billing-org",
-			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: 0},
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		},
 	}
 	require.NoError(t, model.DB.Create(&f.org).Error)
+	// The max_budget column defaults to -1, so persist the finite budget explicitly.
+	require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", f.org.Id).Update("max_budget", int64(0)).Error)
+	f.org.MaxBudget = 0
 
 	f.team = model.Team{
 		OrganizationId:   f.org.Id,
@@ -438,5 +441,167 @@ func TestBillingSessionTenantQuotaBilling(t *testing.T) {
 		assert.Equal(t, 99_700, getTokenRemainQuota(t, tokenID))
 		assert.Equal(t, 300, getTokenUsedQuota(t, tokenID))
 		assert.Equal(t, 500, getUserQuota(t, admin.Id))
+	})
+
+	t.Run("UnlimitedOrganizationAllocatesWithoutTopup", func(t *testing.T) {
+		setupTenantBillingTest(t)
+
+		admin := seedTenantBillingUser(t, "tb-unlimited-org-admin", 0)
+		member := seedTenantBillingUser(t, "tb-unlimited-org-member", 10_000)
+		const tokenID = 9701
+		const tokenKey = "sk-tenant-unlimited-org-key"
+		seedToken(t, tokenID, member.Id, tokenKey, 100_000)
+
+		f := seedTenantBillingHierarchy(t, member.Id)
+		require.NoError(t, model.DB.Model(&model.Organization{}).Where("id = ?", f.org.Id).Update("max_budget", int64(-1)).Error)
+
+		// An unlimited organization allocates quota without any top-up and overdraws its pool.
+		_, err := model.AllocateTenantQuota(model.TenantQuotaTargetOrganization, f.org.Id, model.TenantQuotaTargetTeam, f.team.Id, 600, admin.Id, "")
+		require.NoError(t, err)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetOrganization, f.org.Id, -600, 600)
+		_, err = model.AllocateTenantQuota(model.TenantQuotaTargetTeam, f.team.Id, model.TenantQuotaTargetTeamMember, f.teamMember.Id, 300, admin.Id, "")
+		require.NoError(t, err)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeam, f.team.Id, 300, 300)
+
+		c := newBillingTestContext(t)
+		memberInfo := &relaycommon.RelayInfo{
+			RequestId:       "req-tenant-unlimited-member",
+			UserId:          member.Id,
+			TokenId:         tokenID,
+			TokenKey:        tokenKey,
+			OrganizationId:  f.org.Id,
+			TeamId:          f.team.Id,
+			OriginModelName: "tenant-test-model",
+			UserSetting:     dto.UserSetting{BillingPreference: "wallet_first"},
+		}
+		require.Nil(t, PreConsumeBilling(c, 200, memberInfo))
+		assert.Equal(t, BillingSourceTenant, memberInfo.BillingSource)
+		assert.Equal(t, model.TenantQuotaTargetTeamMember, memberInfo.TenantQuotaTargetType)
+		assert.Equal(t, f.teamMember.Id, memberInfo.TenantQuotaTargetId)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeamMember, f.teamMember.Id, 100, 200)
+		assert.Equal(t, 99_800, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, 200, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, 10_000, getUserQuota(t, member.Id))
+
+		// The unlimited organization itself can overdraw when a service account key pays from it.
+		orgInfo := &relaycommon.RelayInfo{
+			RequestId:        "req-tenant-unlimited-org",
+			TokenId:          tokenID,
+			TokenKey:         tokenKey,
+			IsServiceAccount: true,
+			OrganizationId:   f.org.Id,
+			OriginModelName:  "tenant-test-model",
+		}
+		require.Nil(t, PreConsumeBilling(c, 700, orgInfo))
+		assert.Equal(t, BillingSourceTenant, orgInfo.BillingSource)
+		assert.Equal(t, model.TenantQuotaTargetOrganization, orgInfo.TenantQuotaTargetType)
+		assert.Equal(t, f.org.Id, orgInfo.TenantQuotaTargetId)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetOrganization, f.org.Id, -1300, 1300)
+		assert.Equal(t, 99_100, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, 900, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, 10_000, getUserQuota(t, member.Id))
+	})
+
+	t.Run("UnlimitedMemberDrawsFromContainerBudget", func(t *testing.T) {
+		setupTenantBillingTest(t)
+
+		admin := seedTenantBillingUser(t, "tb-container-admin", 0)
+		member := seedTenantBillingUser(t, "tb-container-member", 10_000)
+		const tokenID = 9801
+		const tokenKey = "sk-tenant-container-key"
+		seedToken(t, tokenID, member.Id, tokenKey, 100_000)
+
+		f := seedTenantBillingHierarchy(t, member.Id)
+		_, err := model.TopupTenantQuota(model.TenantQuotaTargetOrganization, f.org.Id, 500, admin.Id, "")
+		require.NoError(t, err)
+		_, err = model.AllocateTenantQuota(model.TenantQuotaTargetOrganization, f.org.Id, model.TenantQuotaTargetTeam, f.team.Id, 200, admin.Id, "")
+		require.NoError(t, err)
+
+		now := common.GetTimestamp()
+		project := model.Project{
+			TeamId:       f.team.Id,
+			Name:         "tenant-billing-project",
+			TenantPolicy: model.TenantPolicy{Status: model.TenantStatusEnabled, MaxBudget: -1},
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		require.NoError(t, model.DB.Create(&project).Error)
+		projectMember := model.ProjectMember{ProjectId: project.Id, UserId: member.Id, Role: model.ProjectRoleMember, MaxBudget: -1, CreatedAt: now}
+		require.NoError(t, model.DB.Create(&projectMember).Error)
+		_, err = model.AllocateTenantQuota(model.TenantQuotaTargetTeam, f.team.Id, model.TenantQuotaTargetProject, project.Id, 100, admin.Id, "")
+		require.NoError(t, err)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeam, f.team.Id, 100, 100)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetProject, project.Id, 100, 0)
+
+		c := newBillingTestContext(t)
+		// The unlimited project member defers to the project pool.
+		projectInfo := &relaycommon.RelayInfo{
+			RequestId:       "req-tenant-container-project",
+			UserId:          member.Id,
+			TokenId:         tokenID,
+			TokenKey:        tokenKey,
+			OrganizationId:  f.org.Id,
+			TeamId:          f.team.Id,
+			ProjectId:       project.Id,
+			OriginModelName: "tenant-test-model",
+		}
+		require.Nil(t, PreConsumeBilling(c, 80, projectInfo))
+		assert.Equal(t, model.TenantQuotaTargetProject, projectInfo.TenantQuotaTargetType)
+		assert.Equal(t, project.Id, projectInfo.TenantQuotaTargetId)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetProject, project.Id, 20, 80)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetProjectMember, projectMember.Id, 0, 0)
+		assert.Equal(t, 99_920, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, 80, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, 10_000, getUserQuota(t, member.Id))
+
+		// A retry beyond the project pool fails and rolls the token reserve back.
+		apiErr := PreConsumeBilling(c, 150, projectInfo)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+		requireTenantBillingBalance(t, model.TenantQuotaTargetProject, project.Id, 20, 80)
+		assert.Equal(t, 99_920, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, 80, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, 10_000, getUserQuota(t, member.Id))
+
+		// The unlimited team member defers to the team pool.
+		teamInfo := &relaycommon.RelayInfo{
+			RequestId:       "req-tenant-container-team",
+			UserId:          member.Id,
+			TokenId:         tokenID,
+			TokenKey:        tokenKey,
+			OrganizationId:  f.org.Id,
+			TeamId:          f.team.Id,
+			OriginModelName: "tenant-test-model",
+		}
+		require.Nil(t, PreConsumeBilling(c, 50, teamInfo))
+		assert.Equal(t, model.TenantQuotaTargetTeam, teamInfo.TenantQuotaTargetType)
+		assert.Equal(t, f.team.Id, teamInfo.TenantQuotaTargetId)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeam, f.team.Id, 50, 150)
+		assert.Equal(t, 99_870, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, 130, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, 10_000, getUserQuota(t, member.Id))
+
+		// Once the team member receives its own allocation, it pays from that balance.
+		_, err = model.AllocateTenantQuota(model.TenantQuotaTargetTeam, f.team.Id, model.TenantQuotaTargetTeamMember, f.teamMember.Id, 50, admin.Id, "")
+		require.NoError(t, err)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeam, f.team.Id, 0, 200)
+		memberInfo := &relaycommon.RelayInfo{
+			RequestId:       "req-tenant-container-team-member",
+			UserId:          member.Id,
+			TokenId:         tokenID,
+			TokenKey:        tokenKey,
+			OrganizationId:  f.org.Id,
+			TeamId:          f.team.Id,
+			OriginModelName: "tenant-test-model",
+		}
+		require.Nil(t, PreConsumeBilling(c, 30, memberInfo))
+		assert.Equal(t, model.TenantQuotaTargetTeamMember, memberInfo.TenantQuotaTargetType)
+		assert.Equal(t, f.teamMember.Id, memberInfo.TenantQuotaTargetId)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeamMember, f.teamMember.Id, 20, 30)
+		requireTenantBillingBalance(t, model.TenantQuotaTargetTeam, f.team.Id, 0, 200)
+		assert.Equal(t, 99_840, getTokenRemainQuota(t, tokenID))
+		assert.Equal(t, 160, getTokenUsedQuota(t, tokenID))
+		assert.Equal(t, 10_000, getUserQuota(t, member.Id))
 	})
 }

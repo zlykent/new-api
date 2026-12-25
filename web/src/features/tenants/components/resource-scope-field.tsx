@@ -31,6 +31,7 @@ import {
 } from '../lib/resource-scope'
 import {
   useIsGlobalAdmin,
+  useManagedOrganization,
   useOrganizationScopeData,
   useProjectScopeData,
   useTeamScopeData,
@@ -51,11 +52,21 @@ type ResourceScopeFieldProps = {
 export function ResourceScopeField(props: ResourceScopeFieldProps) {
   const { t } = useTranslation()
   const isAdmin = useIsGlobalAdmin()
+  const managedOrganization = useManagedOrganization()
   const scope = normalizeResourceScope(props.scope)
   const ownerId = normalizeOwnerId(scope, props.ownerId)
+  // 组织管理员创建或编辑本组织资源时，组织归属固定为所属组织，不允许改选。
+  const implicitOrganization = isAdmin ? null : managedOrganization
+  const lockedOrganization =
+    scope === RESOURCE_SCOPE.ORGANIZATION &&
+    implicitOrganization &&
+    (ownerId === 0 || ownerId === implicitOrganization.id)
+      ? implicitOrganization
+      : null
+  const effectiveOwnerId = lockedOrganization ? lockedOrganization.id : ownerId
 
   const organizationData = useOrganizationScopeData(
-    scope === RESOURCE_SCOPE.ORGANIZATION
+    scope === RESOURCE_SCOPE.ORGANIZATION && !lockedOrganization
   )
   const teamData = useTeamScopeData(scope === RESOURCE_SCOPE.TEAM)
   const projectData = useProjectScopeData(scope === RESOURCE_SCOPE.PROJECT)
@@ -78,6 +89,14 @@ export function ResourceScopeField(props: ResourceScopeFieldProps) {
 
   const resolvedOwnerOptions = useMemo(() => {
     if (scope === RESOURCE_SCOPE.PUBLIC) return []
+    if (lockedOrganization) {
+      return [
+        {
+          value: String(lockedOrganization.id),
+          label: lockedOrganization.label,
+        },
+      ]
+    }
     if (
       ownerId > 0 &&
       !ownerOptions.some((option) => option.value === String(ownerId))
@@ -91,7 +110,7 @@ export function ResourceScopeField(props: ResourceScopeFieldProps) {
       return [...ownerOptions, { value: String(ownerId), label: fallbackLabel }]
     }
     return ownerOptions
-  }, [ownerId, ownerOptions, scope, t])
+  }, [lockedOrganization, ownerId, ownerOptions, scope, t])
 
   const idPrefix = props.idPrefix ?? 'resource-scope'
   const scopeInputId = `${idPrefix}-scope`
@@ -109,11 +128,21 @@ export function ResourceScopeField(props: ResourceScopeFieldProps) {
     const nextScope = normalizeResourceScope(value)
     if (nextScope === scope) return
     props.onScopeChange(nextScope)
-    props.onOwnerIdChange(0)
+    const nextOwnerId =
+      nextScope === RESOURCE_SCOPE.ORGANIZATION && implicitOrganization
+        ? implicitOrganization.id
+        : 0
+    props.onOwnerIdChange(nextOwnerId)
   }
 
   return (
-    <div className={cn('grid gap-3 sm:grid-cols-2', props.className)}>
+    <div
+      className={cn(
+        'grid gap-3',
+        lockedOrganization ? 'grid-cols-1' : 'sm:grid-cols-2',
+        props.className
+      )}
+    >
       <div className='space-y-1'>
         <label htmlFor={scopeInputId} className='text-sm font-medium'>
           {t('Resource scope')}
@@ -127,7 +156,8 @@ export function ResourceScopeField(props: ResourceScopeFieldProps) {
           aria-label={t('Resource scope')}
         />
       </div>
-      {scope !== RESOURCE_SCOPE.PUBLIC && (
+      {/* 组织管理员的组织归属已隐式绑定本人组织，无需展示不可改选的组织选择框 */}
+      {scope !== RESOURCE_SCOPE.PUBLIC && !lockedOrganization && (
         <div className='space-y-1'>
           <label htmlFor={ownerInputId} className='text-sm font-medium'>
             {ownerLabel}
@@ -135,11 +165,11 @@ export function ResourceScopeField(props: ResourceScopeFieldProps) {
           <Combobox
             id={ownerInputId}
             options={resolvedOwnerOptions}
-            value={ownerId > 0 ? String(ownerId) : ''}
+            value={effectiveOwnerId > 0 ? String(effectiveOwnerId) : ''}
             onValueChange={(value) => props.onOwnerIdChange(Number(value) || 0)}
             placeholder={ownerPlaceholder}
             searchPlaceholder={ownerPlaceholder}
-            disabled={props.disabled}
+            disabled={props.disabled || Boolean(lockedOrganization)}
             aria-label={ownerLabel}
           />
         </div>
